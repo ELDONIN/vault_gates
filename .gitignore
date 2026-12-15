@@ -1,0 +1,78 @@
+# Логи и манифесты запусков
+logs/
+
+# Папка игнорируемых файлов
+ignore/
+
+# Временные файлы конвертации
+.vtmp-*
+*.tmp_compressed.mkv
+
+# Медиафайлы (не коммитим исходники и результаты конвертации)
+
+# Изображения
+*.jpg
+*.jpeg
+*.jpe
+*.png
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.jxl
+*.heic
+*.heif
+*.avif
+*.cr2
+
+# Аудио
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.wma
+*.aiff
+*.alac
+
+# Видео
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.wmv
+*.flv
+*.m4v
+*.mpg
+*.mpeg
+*.webm
+*.ts
+*.m2ts
+*.3gp
+*.3g2
+*.ogv
+
+# Документы, полученные из медиа
+*.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Редакторы и ОС
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

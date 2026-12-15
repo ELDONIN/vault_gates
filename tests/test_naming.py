@@ -1,0 +1,85 @@
+import unittest
+from datetime import datetime
+
+from vault_gates import naming
+
+
+class TestNaming(unittest.TestCase):
+    def test_ext_normalization(self):
+        self.assertEqual(naming.split_ext("IMG_1.JPG"), ("IMG_1", "JPG"))
+        self.assertEqual(naming.split_ext("noext"), ("noext", ""))
+        self.assertEqual(naming.split_ext("a.tar.gz"), ("a.tar", "gz"))
+        self.assertEqual(naming.normalize_ext("JPG"), "jpeg")
+        self.assertEqual(naming.normalize_ext("TIF"), "tiff")
+        self.assertEqual(naming.normalize_ext("PNG"), "png")
+
+    def test_parse_canonical(self):
+        c = naming.parse_canonical("2024-05-01_10.20.30.123~_002.jpeg")
+        self.assertIsNotNone(c)
+        self.assertEqual(c["dt"], datetime(2024, 5, 1, 10, 20, 30))
+        self.assertEqual(c["ms"], 123)
+        self.assertTrue(c["mark"])
+        self.assertEqual(c["counter"], 2)
+        self.assertTrue(c["ext_normalized"])
+        c2 = naming.parse_canonical("2024-05-01_10.20.30.JPG")
+        self.assertIsNotNone(c2)
+        self.assertFalse(c2["ext_normalized"])
+        self.assertIsNone(naming.parse_canonical("2024-13-01_10.20.30.jpeg"))
+        self.assertIsNone(naming.parse_canonical("IMG_20240501_102030.jpg"))
+
+    def test_format_name(self):
+        dt = datetime(2024, 5, 1, 10, 20, 30)
+        self.assertEqual(naming.format_name(dt, None, False, None, "JPG"),
+                         "2024-05-01_10.20.30.jpeg")
+        self.assertEqual(naming.format_name(dt, 123, True, 2, "tif"),
+                         "2024-05-01_10.20.30.123~_002.tiff")
+        self.assertEqual(naming.format_name(dt, None, True, None, "jpeg", "prefix"),
+                         "~2024-05-01_10.20.30.jpeg")
+        self.assertEqual(naming.format_name(dt, None, False, 1000, "png"),
+                         "2024-05-01_10.20.30_1000.png")
+
+    def test_templates(self):
+        cases = [
+            ("Снимок экрана 2024-05-01 102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Снимок экрана_20240501_102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Снимок экрана 2024-05-01 10-20-30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Capture 2024-05-01 10_20_30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Capture_2024-05-01_10_20_30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Screenshot20240501-102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Screenshot 20240501 102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Screenshot_20240501_102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("IMG_20240501_102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("VID_20240501_102030_123", datetime(2024, 5, 1, 10, 20, 30), 123),
+            ("IMG_20240501_102030_extra", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("IMG_20240501_10-20-30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("IMG_2024-05-01_10-20-30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("photo_2024-05-01_10-20-30", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("Video_2024-05-01-102030", datetime(2024, 5, 1, 10, 20, 30), None),
+            ("2024-05-01_10:20:30_123", datetime(2024, 5, 1, 10, 20, 30), 123),
+            ("2024-05-01_10:20:30", datetime(2024, 5, 1, 10, 20, 30), None),
+        ]
+        for stem, expected_dt, expected_ms in cases:
+            with self.subTest(stem=stem):
+                dt, ms, warnings = naming.date_from_name(stem)
+                self.assertEqual(dt, expected_dt)
+                self.assertEqual(ms, expected_ms)
+                self.assertEqual(warnings, [])
+
+    def test_invalid_date(self):
+        dt, ms, warnings = naming.date_from_name("IMG_20241301_102030")
+        self.assertIsNone(dt)
+        self.assertIn("invalid_date", warnings)
+
+    def test_subsec(self):
+        self.assertEqual(naming.ms_from_subsec("1"), 100)
+        self.assertEqual(naming.ms_from_subsec("12"), 120)
+        self.assertEqual(naming.ms_from_subsec("123"), 123)
+        self.assertEqual(naming.ms_from_subsec("045"), 45)
+        self.assertIsNone(naming.ms_from_subsec("000"))
+        # числовое значение тоже поддерживается
+        self.assertEqual(naming.ms_from_subsec(123), 123)
+        self.assertEqual(naming.ms_from_subsec(1), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()
