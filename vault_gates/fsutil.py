@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import uuid
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Iterable, Optional
 
 from . import naming
 
-SKIP_DIRS = {"ignore", "logs"}
+SKIP_DIRS = {"ignore", "logs", "trash"}
 TMP_PREFIX = ".vtmp-"
 
 
@@ -44,6 +45,43 @@ def iter_files(root: Path, exts: Optional[Iterable[str]] = None,
 def temp_path_for(dst: Path) -> Path:
     """Скрытый временный файл в той же папке с тем же расширением, что и dst."""
     return dst.parent / f"{TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}{dst.suffix}"
+
+
+def trash_target(src: Path, trash_dir: Path) -> Path:
+    """Свободный путь в корзине для src (без перезаписи существующих файлов)."""
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    candidate = trash_dir / src.name
+    if not candidate.exists():
+        return candidate
+    stem, ext = naming.split_ext(src.name)
+    counter = 1
+    while True:
+        name = f"{stem}_{counter}.{ext}" if ext else f"{stem}_{counter}"
+        candidate = trash_dir / name
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def move_to_trash(src: Path, trash_dir: Path) -> Path:
+    """Переместить src в корзину (атомарно на той же ФС, иначе копированием)."""
+    dst = trash_target(src, trash_dir)
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))
+    return dst
+
+
+def remove_or_trash(src: Path, trash_dir: Optional[Path]) -> Optional[Path]:
+    """Удалить src или переместить в trash_dir.
+
+    Возвращает путь в корзине либо None, если файл удалён.
+    """
+    if trash_dir is not None:
+        return move_to_trash(src, trash_dir)
+    src.unlink()
+    return None
 
 
 def is_animated_png(path: Path) -> bool:

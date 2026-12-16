@@ -4,6 +4,15 @@ logs/
 # Папка игнорируемых файлов
 ignore/
 
+# Корзина исходников (--trash / --lossy)
+trash/
+
+# Рабочие папки-«drop-box» (содержимое обрабатывается локально)
+rename/
+rename_jxl_opus_mkv/
+rename_webp_opus_mkv/
+photos_to_PDF/
+
 # Временные файлы конвертации
 .vtmp-*
 *.tmp_compressed.mkv

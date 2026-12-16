@@ -11,9 +11,22 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from .models import Stats
+from .models import Stats, disposal_note
 
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
+TOOL_OUTPUT_LIMIT = 2000
+
+
+def truncate_tool_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+    """Обрезать длинный вывод утилиты: оставить начало и конец."""
+    text = (text or "").rstrip()
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    shown = head + tail
+    return (f"{text[:head]}\n… обрезано ({len(text)} символов, показано {shown})\n"
+            f"{text[-tail:]}")
 
 
 class Console:
@@ -37,8 +50,9 @@ class Console:
 
     def _emit(self, stream, text: str) -> None:
         with self._lock:
-            if stream is sys.stdout:
-                self._clear_progress_locked()
+            # прогресс-строка пишется в stdout; перед любым сообщением
+            # (в т.ч. warn/error в stderr) её нужно стереть
+            self._clear_progress_locked()
             stream.write(text + "\n")
             stream.flush()
 
@@ -83,16 +97,26 @@ class Console:
                 sys.stdout.flush()
                 self._progress = False
 
+def _size_note(stats: Stats) -> str:
+    if not (stats.bytes_before and stats.bytes_after):
+        return ""
+    pct = 100.0 * stats.bytes_after / stats.bytes_before
+    return (f"{stats.bytes_before / 1e6:.1f} МБ -> "
+            f"{stats.bytes_after / 1e6:.1f} МБ ({pct:.1f}%)")
+
+
 class RunLog:
     """Лог-файл одного пайплайна (+ манифест для этапов переименования)."""
 
     def __init__(self, path: Path, console: Console,
-                 manifest_path: Optional[Path] = None, level: str = "INFO") -> None:
+                 manifest_path: Optional[Path] = None, level: str = "INFO",
+                 tool_output_full: bool = False) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.console = console
         self.level = level.upper()
         self._threshold = LEVELS.get(self.level, 20)
+        self.tool_output_full = tool_output_full
         self._lock = threading.Lock()
         self._fh = open(self.path, "a", encoding="utf-8")
         self.manifest_path = Path(manifest_path) if manifest_path else None
@@ -146,10 +170,14 @@ class RunLog:
     def tool(self, res) -> None:
         cmd = " ".join(shlex.quote(str(c)) for c in res.cmd)
         self._write_force("DEBUG", f"$ {cmd} (rc={res.rc}, {res.sec}s)")
+        # при ошибке вывод сохраняется полностью, у успешных вызовов — обрезается
+        full = self.tool_output_full or res.rc != 0
         if res.stdout and res.stdout.strip():
-            self._write_force("DEBUG", "stdout:\n" + res.stdout.rstrip())
+            body = res.stdout.rstrip()
+            self._write_force("DEBUG", "stdout:\n" + (body if full else truncate_tool_output(body)))
         if res.stderr and res.stderr.strip():
-            self._write_force("DEBUG", "stderr:\n" + res.stderr.rstrip())
+            body = res.stderr.rstrip()
+            self._write_force("DEBUG", "stderr:\n" + (body if full else truncate_tool_output(body)))
 
     def manifest(self, record: dict) -> None:
         if self._mfh is None:
@@ -160,16 +188,19 @@ class RunLog:
             self._mfh.flush()
 
     def stat(self, label: str, stats: Stats) -> None:
-        extra = ""
-        if stats.bytes_before and stats.bytes_after:
-            pct = 100.0 * stats.bytes_after / stats.bytes_before
-            extra = (f" bytes: {stats.bytes_before / 1e6:.1f} МБ -> "
-                     f"{stats.bytes_after / 1e6:.1f} МБ ({pct:.1f}%)")
-        self._write("INFO", f"{label}: ok={stats.ok} skip={stats.skip} fail={stats.fail}{extra}")
+        note = _size_note(stats)
+        extra = f" bytes: {note}" if note else ""
+        disposed = disposal_note(stats)
+        line = f"{label}: ok={stats.ok} skip={stats.skip} fail={stats.fail}{extra}"
+        if disposed:
+            line += f"; исходники: {disposed}"
+        self._write("INFO", line)
         if self._threshold <= LEVELS["INFO"]:
             self.console.stat(stats, label)
-            if extra:
-                self.console.info("  размер:" + extra.split(" bytes:", 1)[1])
+            if note:
+                self.console.info("  размер: " + note)
+            if disposed:
+                self.console.info("  исходники: " + disposed)
 
     def progress(self, cur: int, total: int, name: str) -> None:
         self.console.progress(cur, total, name)

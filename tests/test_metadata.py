@@ -1,11 +1,13 @@
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
-from vault_gates import metadata
+from vault_gates import context, metadata
+from vault_gates.errors import Interrupted
 
 from tests.helpers import make_image, run_cmd, which
 
@@ -47,6 +49,72 @@ class TestMetadata(unittest.TestCase):
         plain = tmp / "c.jpg"
         make_image(plain)
         self.assertIsNone(metadata.exif_guess(plain))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and which("stat"),
+                         "нужен GNU stat (Linux)")
+    def test_birthtime_batch_matches_per_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p1 = tmp / "a.bin"
+        p2 = tmp / "b.bin"
+        p1.write_bytes(b"1")
+        p2.write_bytes(b"2")
+        batch = metadata.birthtime_batch([p1, p2])
+        self.assertIsNotNone(batch)
+        for path in (p1, p2):
+            expected = metadata._birthtime_linux(path)
+            if expected[0] is None:
+                self.assertNotIn(str(path), batch)
+            else:
+                self.assertEqual(batch.get(str(path)), expected)
+
+    @unittest.skipUnless(which("exiftool") and which("ffmpeg"), "нужны exiftool и ffmpeg")
+    def test_exif_guess_batch(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        jpg1 = tmp / "a.jpg"
+        make_image(jpg1)
+        run_cmd(["exiftool", "-overwrite_original",
+                 "-DateTimeOriginal=2024:05:01 10:20:30",
+                 "-SubSecTimeOriginal=123", str(jpg1)])
+        plain = tmp / "b.jpg"
+        make_image(plain)
+        jpg3 = tmp / "c.jpg"
+        make_image(jpg3)
+        run_cmd(["exiftool", "-overwrite_original",
+                 "-CreateDate=2020:02:03 04:05:06", str(jpg3)])
+
+        result = metadata.exif_guess_batch([jpg1, plain, jpg3])
+        self.assertEqual(result.get(str(jpg1)),
+                         (datetime(2024, 5, 1, 10, 20, 30), 123))
+        self.assertNotIn(str(plain), result)
+        self.assertEqual(result.get(str(jpg3)),
+                         (datetime(2020, 2, 3, 4, 5, 6), None))
+
+    @unittest.skipUnless(which("exiftool") and which("ffmpeg"), "нужны exiftool и ffmpeg")
+    def test_exif_interrupted_is_not_swallowed(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        jpg = tmp / "a.jpg"
+        make_image(jpg)
+        ctx = context.current()
+        ctx.cancel.set()
+        self.addCleanup(ctx.reset_cancel)
+        with self.assertRaises(Interrupted):
+            metadata.exif_guess(jpg)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and which("stat"),
+                         "нужен GNU stat (Linux)")
+    def test_fs_interrupted_is_not_swallowed(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p = tmp / "x.bin"
+        p.write_bytes(b"x")
+        ctx = context.current()
+        ctx.cancel.set()
+        self.addCleanup(ctx.reset_cancel)
+        with self.assertRaises(Interrupted):
+            metadata.fs_guess(p)
 
 
 if __name__ == "__main__":

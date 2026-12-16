@@ -1,3 +1,4 @@
+import random
 import unittest
 from datetime import datetime
 
@@ -79,6 +80,57 @@ class TestNaming(unittest.TestCase):
         # числовое значение тоже поддерживается
         self.assertEqual(naming.ms_from_subsec(123), 123)
         self.assertEqual(naming.ms_from_subsec(1), 100)
+
+    def test_format_parse_roundtrip(self):
+        rnd = random.Random(1234)
+        for _ in range(200):
+            dt = datetime(1990 + rnd.randrange(60), 1 + rnd.randrange(12),
+                          1 + rnd.randrange(28), rnd.randrange(24),
+                          rnd.randrange(60), rnd.randrange(60))
+            ms = rnd.choice([None, rnd.randrange(1, 1000)])
+            mark = rnd.choice([False, True])
+            counter = rnd.choice([None, rnd.randrange(1, 5000)])
+            pos = rnd.choice(["suffix", "prefix"])
+            name = naming.format_name(dt, ms, mark, counter, "JPG", pos)
+            parsed = naming.parse_canonical(name)
+            self.assertIsNotNone(parsed, name)
+            self.assertEqual(parsed["dt"], dt)
+            self.assertEqual(parsed["ms"], ms)
+            self.assertEqual(parsed["mark"], mark)
+            self.assertEqual(parsed["counter"], counter)
+            self.assertEqual(parsed["ext_norm"], "jpeg")
+            self.assertTrue(parsed["ext_normalized"])
+
+    def test_date_from_name_fuzz(self):
+        rnd = random.Random(42)
+        alphabet = "0123456789-_:. IMGVIDСнимокэранаCaptureScreenshotphoto_"
+        for _ in range(300):
+            stem = "".join(rnd.choice(alphabet) for _ in range(rnd.randrange(0, 40)))
+            dt, ms, warnings = naming.date_from_name(stem)
+            if dt is not None:
+                self.assertIsInstance(dt, datetime)
+            if ms is not None:
+                self.assertIsInstance(ms, int)
+                self.assertTrue(0 < ms < 1000)
+            self.assertTrue(all(isinstance(w, str) for w in warnings))
+
+    def test_pipeline_inputs_are_known_media(self):
+        from vault_gates import photos_to_pdf
+        from vault_gates.convert import jxl, mkv, opus, webp
+        for exts in (jxl.INPUT_EXTS, webp.INPUT_EXTS, opus.INPUT_EXTS,
+                     mkv.INPUT_EXTS, photos_to_pdf.PHOTO_EXTS):
+            self.assertLessEqual(set(exts), naming.MEDIA_EXTS)
+        for ext in ("jxl", "webp", "opus", "mkv"):
+            self.assertIn(ext, naming.MEDIA_EXTS)
+
+    def test_formats_registry_consistency(self):
+        from vault_gates import formats
+        self.assertEqual(formats.MEDIA_EXTS,
+                         formats.IMAGE_EXTS | formats.VIDEO_EXTS | formats.AUDIO_EXTS)
+        self.assertEqual(naming.MEDIA_EXTS, formats.MEDIA_EXTS)
+        for stage, exts in formats.STAGE_INPUTS.items():
+            self.assertLessEqual(set(exts), formats.MEDIA_EXTS, stage)
+        self.assertLessEqual(formats.OUTPUT_EXTS, formats.MEDIA_EXTS)
 
 
 if __name__ == "__main__":

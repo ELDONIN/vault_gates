@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Optional
 
 
+DEFAULT_MAX_JOBS = 4
+
+
 @dataclass
 class Stats:
     ok: int = 0
@@ -16,6 +19,8 @@ class Stats:
     fail: int = 0
     bytes_before: int = 0
     bytes_after: int = 0
+    deleted: int = 0
+    trashed: int = 0
 
     def merge(self, other: "Stats") -> None:
         self.ok += other.ok
@@ -23,6 +28,18 @@ class Stats:
         self.fail += other.fail
         self.bytes_before += other.bytes_before
         self.bytes_after += other.bytes_after
+        self.deleted += other.deleted
+        self.trashed += other.trashed
+
+
+def disposal_note(stats: Stats) -> str:
+    """Человекочитаемая сводка: что стало с исходниками."""
+    parts = []
+    if stats.deleted:
+        parts.append(f"удалено {stats.deleted}")
+    if stats.trashed:
+        parts.append(f"в корзину {stats.trashed}")
+    return ", ".join(parts)
 
 
 @dataclass
@@ -40,9 +57,11 @@ class Options:
     jobs: int = 0
     keep_source: bool = False
     overwrite: bool = False
+    trash_dir: Optional[Path] = None
     prefix_protect: str = "ns_"
     log_dir: Optional[Path] = None
     log_level: str = "INFO"
+    log_tool_output: str = "short"  # short | full
     no_color: bool = False
     verbose: bool = False
     debug: bool = False
@@ -71,4 +90,6 @@ class Options:
     no_compress: bool = False
 
     def effective_jobs(self) -> int:
-        return self.jobs if self.jobs > 0 else (os.cpu_count() or 4)
+        if self.jobs > 0:
+            return self.jobs
+        return min(os.cpu_count() or DEFAULT_MAX_JOBS, DEFAULT_MAX_JOBS)

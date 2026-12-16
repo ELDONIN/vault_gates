@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +7,15 @@ from vault_gates.convert import jxl, mkv, opus, webp
 from vault_gates.models import Options
 
 from tests.helpers import make_apng, make_audio, make_image, make_log, make_video, run_cmd, which
+
+
+def probe_codec(path: Path, stream: str) -> str:
+    import subprocess
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", stream,
+         "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True)
+    return res.stdout.strip()
 
 
 @unittest.skipUnless(which("ffmpeg") and which("cjxl") and which("djxl"),
@@ -57,6 +65,43 @@ class TestJxl(unittest.TestCase):
         self.assertEqual(stats.skip, 1)
         self.assertTrue(jpg.exists())
         self.assertEqual((self.work / "c.jxl").read_bytes(), b"existing")
+
+    def test_overwrite_replaces_target(self):
+        jpg = self.work / "d.jpg"
+        make_image(jpg)
+        target = self.work / "d.jxl"
+        target.write_bytes(b"old")
+        stats = self._run(Options(overwrite=True))
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        self.assertFalse(jpg.exists())
+        self.assertGreater(target.stat().st_size, 3)
+
+    def test_apng_is_encoded_as_animation(self):
+        png = self.work / "anim.png"
+        make_apng(png)
+        self.assertTrue(fsutil.is_animated_png(png))
+        stats = self._run()
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        out = self.work / "anim.jxl"
+        self.assertTrue(out.exists())
+        self.assertFalse(png.exists())
+        probe = probe_codec(out, "v:0")
+        self.assertEqual(probe, "jpegxl_anim")
+
+    def test_lossy_distance_option(self):
+        jpg = self.work / "e.jpg"
+        make_image(jpg)
+        stats = self._run(Options(lossy=True, distance=1.0, no_size_check=True))
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        self.assertTrue((self.work / "e.jxl").exists())
+
+    def test_no_lossless_jpeg_reencodes_pixels(self):
+        jpg = self.work / "f.jpg"
+        make_image(jpg)
+        stats = self._run(Options(no_lossless_jpeg=True))
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        self.assertTrue((self.work / "f.jxl").exists())
+        self.assertFalse(jpg.exists())
 
 
 @unittest.skipUnless(which("ffmpeg") and which("cwebp") and which("dwebp"),
@@ -110,6 +155,35 @@ class TestWebp(unittest.TestCase):
         self.assertTrue((self.work / "src.webp").exists())
         self.assertFalse((self.work / "src.jxl").exists())
 
+    def test_same_stem_sources_do_not_overwrite_each_other(self):
+        jpg = self.work / "a.jpg"
+        png = self.work / "a.png"
+        make_image(jpg)
+        make_image(png)
+        stats = self._run(Options(jobs=4))
+        self.assertEqual((stats.ok, stats.skip, stats.fail), (1, 1, 0))
+        self.assertTrue((self.work / "a.webp").exists())
+        leftovers = [p.name for p in (jpg, png) if p.exists()]
+        self.assertEqual(len(leftovers), 1, leftovers)
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()),
+                         sorted(["a.webp", *leftovers]))
+
+    def test_lossless_level_option(self):
+        png = self.work / "z.png"
+        make_image(png)
+        stats = self._run(Options(webp_z=4))
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        self.assertTrue((self.work / "z.webp").exists())
+
+    def test_lossy_method_and_keep_source(self):
+        png = self.work / "m.png"
+        make_image(png)
+        stats = self._run(Options(lossy=True, quality=75, webp_method=2,
+                                  keep_source=True, no_size_check=True))
+        self.assertEqual((stats.ok, stats.fail), (1, 0))
+        self.assertTrue(png.exists())
+        self.assertTrue((self.work / "m.webp").exists())
+
 
 @unittest.skipUnless(which("ffmpeg"), "нужен ffmpeg")
 class TestOpus(unittest.TestCase):
@@ -124,8 +198,25 @@ class TestOpus(unittest.TestCase):
             stats = opus.run(work, Options(), log)
             log.close()
             self.assertEqual((stats.ok, stats.fail), (1, 0))
+            self.assertEqual(stats.deleted, 1)
+            self.assertEqual(stats.trashed, 0)
             self.assertTrue((work / "a.opus").exists())
             self.assertFalse(wav.exists())
+
+    def test_trash_stats(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "rename_jxl_opus_mkv"
+            work.mkdir()
+            wav = work / "a.wav"
+            make_audio(wav)
+            trash = root / "trash"
+            log = make_log(root, "opus_trash")
+            stats = opus.run(work, Options(trash_dir=trash), log)
+            log.close()
+            self.assertEqual((stats.ok, stats.fail), (1, 0))
+            self.assertEqual((stats.deleted, stats.trashed), (0, 1))
+            self.assertTrue((trash / "a.wav").exists())
 
 
 @unittest.skipUnless(which("ffmpeg") and which("ffprobe"), "нужны ffmpeg и ffprobe")
@@ -157,6 +248,55 @@ class TestMkv(unittest.TestCase):
             self.assertEqual(stats2.fail, 0)
             self.assertEqual(stats2.skip, 1)
             self.assertTrue(out.exists())
+
+    def test_inplace_mkv_reencoded_when_audio_not_opus(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "rename_jxl_opus_mkv"
+            work.mkdir()
+            mkv_file = work / "clip.mkv"
+            run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                     "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.4",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+                     "-shortest", "-c:v", "mpeg4", "-c:a", "aac", str(mkv_file)])
+            log = make_log(root, "mkv_inplace")
+            stats = mkv.run(work, Options(no_size_check=True), log)
+            log.close()
+            self.assertEqual((stats.ok, stats.fail), (1, 0))
+            self.assertTrue(mkv_file.exists())
+            self.assertEqual(sorted(p.name for p in work.iterdir()), ["clip.mkv"])
+            self.assertEqual(probe_codec(mkv_file, "v:0"), "hevc")
+            self.assertEqual(probe_codec(mkv_file, "a:0"), "opus")
+
+            log2 = make_log(root, "mkv_inplace2")
+            stats2 = mkv.run(work, Options(no_size_check=True), log2)
+            log2.close()
+            self.assertEqual((stats2.ok, stats2.skip, stats2.fail), (0, 1, 0))
+
+    def test_mov_text_subtitles_fallback_to_srt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "rename_jxl_opus_mkv"
+            work.mkdir()
+            srt = work / "subs.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:00,300\nhello\n", encoding="utf-8")
+            mp4 = work / "clip.mp4"
+            run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                     "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.4",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+                     "-i", str(srt), "-shortest",
+                     "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "mov_text", str(mp4)])
+            srt.unlink()
+            log = make_log(root, "mkv_subs")
+            stats = mkv.run(work, Options(no_size_check=True), log)
+            log.close()
+            self.assertEqual((stats.ok, stats.fail), (1, 0))
+            out = work / "clip.mkv"
+            self.assertTrue(out.exists())
+            self.assertFalse(mp4.exists())
+            self.assertEqual(probe_codec(out, "s:0"), "subrip")
+            log_text = (root / "logs" / "mkv_subs.log").read_text(encoding="utf-8")
+            self.assertIn("перекодирование в SRT", log_text)
 
 
 if __name__ == "__main__":

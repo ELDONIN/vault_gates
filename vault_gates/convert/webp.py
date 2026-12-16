@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
-from .. import fsutil, tools
-from ..errors import ConversionError, Interrupted, ToolMissingError
+from .. import formats, fsutil, tools
+from ..errors import ConversionError, Interrupted
 from ..models import Options, Stats
 from . import runner
 
-INPUT_EXTS = {"jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "jxl"}
+INPUT_EXTS = formats.WEBP_INPUT_EXTS
 
 
 def discover(root: Path) -> list[Path]:
@@ -32,24 +33,18 @@ def _needs_tools(files: list[Path]) -> set[str]:
     return need
 
 
-def required_tools(root: Path, opts: Options) -> set[str]:
-    return _needs_tools(discover(root))
-
-
-def _tool_error(name: str, res) -> str:
-    tail = tools.tail(res.stderr) or tools.tail(res.stdout)
-    msg = f"{name} завершился с кодом {res.rc}"
-    if tail:
-        msg += f":\n{tail}"
-    return msg
+def required_tools(root: Path, opts: Options,
+                   files: Optional[list[Path]] = None) -> set[str]:
+    sources = discover(root) if files is None else files
+    return _needs_tools(sources)
 
 
 def run(root: Path, opts: Options, log) -> Stats:
     log.stage("Этап: изображения → WebP")
-    need = required_tools(root, opts)
+    files = discover(root)
+    need = _needs_tools(files)
     if need:
         tools.require_tools(sorted(need))
-    files = discover(root)
 
     def worker(src: Path) -> runner.Outcome:
         suffix = src.suffix.lower()
@@ -70,11 +65,11 @@ def run(root: Path, opts: Options, log) -> Stats:
                 if suffix == ".jxl":
                     res = tools.run_tool(["djxl", str(src), str(prep)], log=log)
                     if res.rc != 0 or not prep.exists() or prep.stat().st_size == 0:
-                        raise ConversionError(_tool_error("djxl", res))
+                        raise ConversionError(tools.tool_error("djxl", res))
                 else:
                     res = tools.run_tool(["magick", str(src), str(prep)], log=log)
                     if res.rc != 0 or not prep.exists() or prep.stat().st_size == 0:
-                        raise ConversionError(_tool_error("magick", res))
+                        raise ConversionError(tools.tool_error("magick", res))
                 src_for_encode = prep
             if opts.lossy:
                 return ["cwebp", "-q", str(opts.quality), "-m", str(opts.webp_method),
@@ -83,7 +78,8 @@ def run(root: Path, opts: Options, log) -> Stats:
                     "-metadata", "all", str(src_for_encode), "-o", str(tmp)]
 
         try:
-            return runner.convert_one(src, dst, build, log, opts)
+            return runner.convert_one(src, dst, build, log, opts,
+                                      size_check=opts.lossy and not opts.no_size_check)
         except Interrupted:
             raise
         finally:

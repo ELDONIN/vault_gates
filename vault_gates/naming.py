@@ -9,11 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-IMAGE_EXTS = {"jpg", "jpeg", "jxl", "png", "gif", "bmp", "tiff", "tif",
-              "webp", "heic", "heif", "avif", "cr2"}
-VIDEO_EXTS = {"mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "mpg",
-              "mpeg", "webm", "3gp", "3g2", "ogv"}
-MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
+from . import formats
+
+IMAGE_EXTS = formats.IMAGE_EXTS
+VIDEO_EXTS = formats.VIDEO_EXTS
+AUDIO_EXTS = formats.AUDIO_EXTS
+MEDIA_EXTS = formats.MEDIA_EXTS
 
 EXT_ALIASES = {"jpg": "jpeg", "tif": "tiff"}
 

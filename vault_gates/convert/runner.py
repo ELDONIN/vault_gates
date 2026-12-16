@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from .. import fsutil, tools
+from .. import context, fsutil, tools
 from ..errors import ConversionError, Interrupted
 from ..models import Options, Stats
 
@@ -22,6 +22,8 @@ class Outcome:
     reason: str = ""
     src_size: int = 0
     dst_size: int = 0
+    error: str = ""
+    disposed: str = ""  # "" | "deleted" | "trashed"
 
 
 def size_of(path: Optional[Path]) -> int:
@@ -39,29 +41,38 @@ def skip_outcome(src: Path, dst: Path, reason: str) -> Outcome:
 
 def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
                 opts: Options, *, size_check: bool = False,
-                preserve_mtime: bool = False) -> Outcome:
-    """Конвертировать один файл: temp + проверка + атомарный os.replace."""
+                preserve_mtime: bool = False,
+                allow_inplace: bool = False) -> Outcome:
+    """Конвертировать один файл: temp + проверка + атомарный os.replace.
+
+    Целевое имя резервируется на время конвертации, чтобы два параллельных
+    потока с разными исходниками и одинаковым stem (a.jpg + a.png → a.jxl)
+    не перезаписали результат друг друга.
+    """
     src_size = size_of(src)
-    if dst == src:
+    if dst == src and not allow_inplace:
         return skip_outcome(src, dst, "already-target")
-    if dst.exists() and not opts.overwrite:
+    if dst != src and dst.exists() and not opts.overwrite:
         return skip_outcome(src, dst, "exists")
     if opts.dry_run:
         log.info(f"[dry-run] '{src.name}' -> '{dst.name}'")
         return Outcome(src, dst, "ok", "dry-run", src_size, 0)
 
+    ctx = context.current()
+    key = ctx.reserve_target(dst)
+    if key is None:
+        return skip_outcome(src, dst, "target-busy")
     tmp = fsutil.temp_path_for(dst)
     try:
+        # повторная проверка после резервирования: цель могла появиться,
+        # пока мы ждали освобождения/захвата
+        if dst != src and dst.exists() and not opts.overwrite:
+            return skip_outcome(src, dst, "exists")
         cmd = build_cmd(tmp)
         res = tools.run_tool(cmd, log=log)
         ok = res.rc == 0 and tmp.exists() and tmp.stat().st_size > 0
         if not ok:
-            tail = tools.tail(res.stderr) or tools.tail(res.stdout)
-            exe = Path(res.cmd[0]).name
-            msg = f"{exe} завершился с кодом {res.rc}"
-            if tail:
-                msg += f":\n{tail}"
-            raise ConversionError(msg)
+            raise ConversionError(tools.tool_error(Path(res.cmd[0]).name, res))
         new_size = tmp.stat().st_size
         if size_check and new_size >= src_size:
             tmp.unlink(missing_ok=True)
@@ -70,18 +81,26 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
             st = src.stat()
             os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
         os.replace(tmp, dst)
+        disposed = ""
         if dst != src and not opts.keep_source:
             try:
-                src.unlink()
+                trashed = fsutil.remove_or_trash(src, opts.trash_dir)
+                if trashed is not None:
+                    disposed = "trashed"
+                    log.file_info(f"В корзину: '{src}' -> '{trashed}'")
+                else:
+                    disposed = "deleted"
             except OSError as exc:
                 log.warn(f"Не удалось удалить исходник '{src}': {exc}")
-        return Outcome(src, dst, "ok", "", src_size, new_size)
+        return Outcome(src, dst, "ok", "", src_size, new_size, "", disposed)
     except Interrupted:
         tmp.unlink(missing_ok=True)
         raise
     except Exception as exc:
         tmp.unlink(missing_ok=True)
-        return Outcome(src, dst, "fail", str(exc), src_size, 0)
+        return Outcome(src, dst, "fail", "error", src_size, 0, str(exc))
+    finally:
+        ctx.release_target(key)
 
 
 def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
@@ -96,10 +115,11 @@ def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
     done = 0
     lock = threading.Lock()
     results: list[Outcome] = []
+    ctx = context.current()
 
     def wrapped(src: Path) -> Outcome:
         nonlocal done
-        if tools.CANCEL.is_set():
+        if ctx.cancelled:
             raise Interrupted()
         out = worker(src)
         with lock:
@@ -122,9 +142,10 @@ def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
                         raise
                     except Exception as exc:  # неожиданная ошибка в worker
                         src = futs[fut]
-                        results.append(Outcome(src, None, "fail", str(exc), size_of(src), 0))
+                        results.append(Outcome(src, None, "fail", "error",
+                                               size_of(src), 0, str(exc)))
             except BaseException:
-                tools.CANCEL.set()
+                ctx.request_cancel()
                 for fut in futs:
                     fut.cancel()
                 ex.shutdown(wait=True, cancel_futures=True)
@@ -139,6 +160,10 @@ def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
             stats.ok += 1
             stats.bytes_before += out.src_size
             stats.bytes_after += out.dst_size
+            if out.disposed == "deleted":
+                stats.deleted += 1
+            elif out.disposed == "trashed":
+                stats.trashed += 1
             if out.reason != "dry-run":
                 log.file_info(f"OK: '{out.src}' -> '{out.dst}' ({out.src_size} -> {out.dst_size})")
         elif out.action == "skip":
@@ -146,5 +171,5 @@ def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
             log.file_info(f"Пропуск: '{out.src}' ({out.reason})")
         else:
             stats.fail += 1
-            log.error(f"Ошибка '{out.src}': {out.reason}")
+            log.error(f"Ошибка '{out.src}': {out.error or out.reason}")
     return stats

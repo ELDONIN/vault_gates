@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import threading
 import time
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
+from . import context
 from .errors import Interrupted, ToolMissingError
 
 TOOL_HINTS = {
@@ -23,25 +23,6 @@ TOOL_HINTS = {
     "img2pdf": "img2pdf",
     "stat": "coreutils",
 }
-
-CANCEL = threading.Event()
-_ACTIVE: set[subprocess.Popen] = set()
-_LOCK = threading.Lock()
-
-
-def reset_cancel() -> None:
-    CANCEL.clear()
-
-
-def request_cancel() -> None:
-    CANCEL.set()
-    with _LOCK:
-        procs = list(_ACTIVE)
-    for proc in procs:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
 
 
 def package_hint(tool: str) -> str:
@@ -75,9 +56,28 @@ def tail(text: str, lines: int = 10) -> str:
     return "\n".join(rows[-lines:])
 
 
+def tool_error(name: str, res: ToolResult) -> str:
+    """Человекочитаемое описание сбоя внешней утилиты."""
+    tail_text = tail(res.stderr) or tail(res.stdout)
+    msg = f"{name} завершился с кодом {res.rc}"
+    if tail_text:
+        msg += f":\n{tail_text}"
+    return msg
+
+
 def run_tool(cmd: Sequence[object], log=None, timeout: Optional[float] = None) -> ToolResult:
-    if CANCEL.is_set():
+    ctx = context.current()
+    if ctx.cancelled:
         raise Interrupted()
+    slots = ctx.acquire_slot()
+    try:
+        return _run_tool_unlocked(ctx, cmd, log=log, timeout=timeout)
+    finally:
+        slots.release()
+
+
+def _run_tool_unlocked(ctx: context.RunContext, cmd: Sequence[object], log=None,
+                       timeout: Optional[float] = None) -> ToolResult:
     argv = [str(c) for c in cmd]
     t0 = time.perf_counter()
     try:
@@ -87,12 +87,19 @@ def run_tool(cmd: Sequence[object], log=None, timeout: Optional[float] = None) -
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except FileNotFoundError as exc:
         raise ToolMissingError(f"Не найдена утилита '{argv[0]}' ({package_hint(argv[0])})") from exc
 
-    with _LOCK:
-        _ACTIVE.add(proc)
+    ctx.register_process(proc)
+    if ctx.cancelled:
+        # сигнал пришёл между Popen и регистрацией процесса
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -103,13 +110,12 @@ def run_tool(cmd: Sequence[object], log=None, timeout: Optional[float] = None) -
         else:
             rc = proc.returncode if proc.returncode is not None else -1
     finally:
-        with _LOCK:
-            _ACTIVE.discard(proc)
+        ctx.unregister_process(proc)
 
     res = ToolResult(rc=rc, stdout=stdout or "", stderr=stderr or "",
                      sec=round(time.perf_counter() - t0, 3), cmd=argv)
     if log is not None:
         log.tool(res)
-    if CANCEL.is_set():
+    if ctx.cancelled:
         raise Interrupted()
     return res
