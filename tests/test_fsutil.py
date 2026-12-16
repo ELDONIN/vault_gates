@@ -44,6 +44,16 @@ class TestTrash(unittest.TestCase):
         (self.trash / "IMG_20240102_030405.jpg").write_bytes(b"x")
         self.assertEqual(fsutil.iter_files(self.root), [])
 
+    def test_numbered_service_dirs_are_skipped_by_iter_files(self):
+        for name in ("!00_ignore", "!99_logs", "!98_trash"):
+            d = self.root / name
+            d.mkdir()
+            (d / "IMG_20240102_030405.jpg").write_bytes(b"x")
+        work = self.root / "work"
+        work.mkdir()
+        (work / "a.jpg").write_bytes(b"x")
+        self.assertEqual(fsutil.iter_files(self.root), [work / "a.jpg"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,16 +1,21 @@
 import contextlib
 import io
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from vault_gates import context, tools
+from vault_gates import context, layout, tools
 from vault_gates.cli import _log_base, build_parser, cli_main, PIPELINE_ORDER
 
 from tests.helpers import make_image, which
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestCliValidation(unittest.TestCase):
@@ -47,7 +52,7 @@ class TestCliValidation(unittest.TestCase):
             rc = cli_main(root, ["--dry-run", "--no-color", "--log-dir", str(custom), "rename"])
             self.assertEqual(rc, 0)
             self.assertTrue(list(custom.glob("rename_*.log")))
-            self.assertFalse((root / "logs").exists())
+            self.assertFalse((root / layout.FOLDER_LOGS).exists())
 
     def test_log_base_uniqueness(self):
         with tempfile.TemporaryDirectory() as td:
@@ -62,7 +67,7 @@ class TestCliValidation(unittest.TestCase):
     def test_prefix_protect_disabled(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename"
+            work = root / layout.PIPELINE_DIRS["rename"]
             work.mkdir()
             p = work / "ns_holiday.png"
             p.write_bytes(b"x")
@@ -77,7 +82,7 @@ class TestCliValidation(unittest.TestCase):
     def test_mark_policy_all(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename"
+            work = root / layout.PIPELINE_DIRS["rename"]
             work.mkdir()
             (work / "IMG_20240102_030405.jpg").write_bytes(b"x")
             rc = cli_main(root, ["--no-color", "--mark-policy", "all", "rename"])
@@ -87,7 +92,7 @@ class TestCliValidation(unittest.TestCase):
     def test_min_date_option(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename"
+            work = root / layout.PIPELINE_DIRS["rename"]
             work.mkdir()
             (work / "IMG_19850102_030405.jpg").write_bytes(b"x")
             self.assertEqual(cli_main(root, ["--no-color", "rename"]), 0)
@@ -95,7 +100,7 @@ class TestCliValidation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename"
+            work = root / layout.PIPELINE_DIRS["rename"]
             work.mkdir()
             (work / "IMG_19850102_030405.jpg").write_bytes(b"x")
             self.assertEqual(
@@ -122,7 +127,7 @@ class TestCliValidation(unittest.TestCase):
     def test_missing_tool_returns_2(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_jxl_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_jxl_opus_mkv"]
             work.mkdir(parents=True)
             (work / "a.jpg").write_bytes(b"x")
             err = io.StringIO()
@@ -131,12 +136,13 @@ class TestCliValidation(unittest.TestCase):
                 rc = cli_main(root, ["--no-color", "rename_jxl_opus_mkv"])
             self.assertEqual(rc, 2)
             self.assertIn("Не найдены обязательные утилиты", err.getvalue())
+            self.assertIn("ошибка:", err.getvalue())
 
     @unittest.skipUnless(which("magick"), "нужен magick")
     def test_fail_count_returns_1(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "photos_to_PDF"
+            work = root / layout.PIPELINE_DIRS["photos_to_PDF"]
             work.mkdir(parents=True)
             (work / "bad.png").write_bytes(b"not an image")
             with contextlib.redirect_stdout(io.StringIO()), \
@@ -148,6 +154,114 @@ class TestCliValidation(unittest.TestCase):
         args = build_parser().parse_args(["--log-level", "debug"])
         self.assertEqual(args.log_level, "DEBUG")
 
+    def test_default_pipeline_order_matches_folder_numbers(self):
+        # !03_rename (пайплайн rename) выполняется третьим — порядок как в нумерации папок
+        self.assertEqual(PIPELINE_ORDER, ["rename_jxl_opus_mkv", "rename_webp_opus_mkv",
+                                          "rename", "photos_to_PDF",
+                                          "rename_add_~", "rename_remove_~"])
+        folders = [layout.PIPELINE_DIRS[name] for name in PIPELINE_ORDER]
+        self.assertEqual(folders, sorted(folders))
+
+    def test_log_format_and_quiet_options(self):
+        parser = build_parser()
+        self.assertEqual(parser.parse_args([]).log_format, "text")
+        args = parser.parse_args(["--log-format", "jsonl", "--quiet"])
+        self.assertEqual(args.log_format, "jsonl")
+        self.assertTrue(args.quiet)
+        self.assertFalse(parser.parse_args([]).quiet)
+        with tempfile.TemporaryDirectory() as td:
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(Path(td), ["--log-format", "bogus", "rename"]), 2)
+
+    def test_table_style_option(self):
+        parser = build_parser()
+        self.assertEqual(parser.parse_args([]).table_style, "auto")
+        self.assertEqual(parser.parse_args(["--table-style", "box"]).table_style, "box")
+        with tempfile.TemporaryDirectory() as td:
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(Path(td), ["--table-style", "bogus", "rename"]), 2)
+
+    def test_table_style_box_prints_frames(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / layout.PIPELINE_DIRS["rename"]
+            work.mkdir()
+            (work / "IMG_20240102_030405.jpg").write_bytes(b"x")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(root, ["--no-color", "--table-style", "box", "rename"])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("╭─ rename ─", text)
+            self.assertNotIn("(!03_rename)", text)
+            self.assertIn("Итого за запуск", text)
+            self.assertIn("пайплайн", text)
+            self.assertIn("этап", text)
+            self.assertIn("│", text)
+            # в табличном режиме построчные строки статистики и заголовки этапов не печатаются
+            self.assertNotIn("ok=1 skip=0 fail=0", text)
+            self.assertNotIn("▸", text)
+            self.assertNotIn("── rename", text)
+
+    def test_table_style_auto_is_plain_when_not_tty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(root, ["--dry-run", "--no-color", "rename"])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertNotIn("╭", text)
+            self.assertIn("Итого за запуск", text)
+            # отдельных заголовков пайплайна/этапов в консоли нет и в plain-режиме
+            self.assertNotIn("──", text)
+            self.assertNotIn("▸", text)
+
+    def test_cli_jsonl_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli_main(root, ["--dry-run", "--no-color",
+                                     "--log-format", "jsonl", "rename"])
+            self.assertEqual(rc, 0)
+            logs = list((root / layout.FOLDER_LOGS).glob("rename_*.log"))
+            self.assertEqual(len(logs), 1)
+            records = [json.loads(line) for line in
+                       logs[0].read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(records)
+            for rec in records:
+                self.assertIn("ts", rec)
+                self.assertIn("kind", rec)
+                self.assertIn("level", rec)
+                self.assertIn("msg", rec)
+            kinds = {r["kind"] for r in records}
+            self.assertIn("header", kinds)
+            self.assertIn("stage", kinds)
+            self.assertIn("stat", kinds)
+
+    def test_quiet_suppresses_stdout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(root, ["--dry-run", "--no-color", "--quiet", "rename"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_verbose_shows_file_events(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / layout.PIPELINE_DIRS["rename"]
+            work.mkdir()
+            (work / "IMG_20240102_030405.jpg").write_bytes(b"x")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli_main(root, ["--no-color", "-v", "rename"])
+            self.assertEqual(rc, 0)
+            self.assertIn("RENAMED", out.getvalue())
+
     def test_log_tool_output_option(self):
         args = build_parser().parse_args(["--log-tool-output", "full"])
         self.assertEqual(args.log_tool_output, "full")
@@ -155,20 +269,53 @@ class TestCliValidation(unittest.TestCase):
             rc = cli_main(Path(td), ["--log-tool-output", "bogus", "rename"])
             self.assertEqual(rc, 2)
 
+    def test_log_max_size_option(self):
+        self.assertEqual(build_parser().parse_args([]).log_max_size, 50_000_000)
+        for text, expected in (("50M", 50_000_000), ("50MB", 50_000_000),
+                               ("512K", 512_000), ("1G", 1_000_000_000), ("0", 0)):
+            args = build_parser().parse_args(["--log-max-size", text])
+            self.assertEqual(args.log_max_size, expected, text)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for bad in ("bogus", "-1", "50X"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli_main(root, ["--log-max-size", bad, "rename"]), 2)
+
+    def test_log_max_size_prunes_old_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_dir = root / layout.FOLDER_LOGS
+            log_dir.mkdir()
+            old_log = log_dir / "rename_20240101_000000.log"
+            old_man = log_dir / "rename_20240101_000000.jsonl"
+            old_log.write_bytes(b"x" * 60_000)
+            old_man.write_bytes(b"x" * 60_000)
+            foreign = log_dir / "notes.txt"
+            foreign.write_bytes(b"x" * 60_000)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli_main(root, ["--dry-run", "--no-color",
+                                     "--log-max-size", "100K", "rename"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(old_log.exists())
+            self.assertFalse(old_man.exists())
+            self.assertTrue(foreign.exists())
+            size = sum(p.stat().st_size for p in log_dir.glob("rename_*.log"))
+            self.assertLessEqual(size, 100_000)
+
     def test_dry_run_does_not_create_workdirs(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rc = cli_main(root, ["--dry-run", "--no-color", "rename"])
             self.assertEqual(rc, 0)
-            self.assertFalse((root / "rename").exists())
-            self.assertTrue((root / "logs").is_dir())
+            self.assertFalse((root / layout.PIPELINE_DIRS["rename"]).exists())
+            self.assertTrue((root / layout.FOLDER_LOGS).is_dir())
 
     def test_duplicate_folders_are_deduplicated(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rc = cli_main(root, ["--dry-run", "--no-color", "rename", "rename"])
             self.assertEqual(rc, 0)
-            logs = list((root / "logs").glob("rename_*.log"))
+            logs = list((root / layout.FOLDER_LOGS).glob("rename_*.log"))
             self.assertEqual(len(logs), 1)
 
 
@@ -178,10 +325,10 @@ class TestCli(unittest.TestCase):
     def test_end_to_end_pipeline(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_jxl_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_jxl_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
-            ignore = root / "ignore"
+            ignore = root / layout.FOLDER_IGNORE
             ignore.mkdir()
             (ignore / "x.jpg").write_bytes(b"keep")
 
@@ -190,11 +337,13 @@ class TestCli(unittest.TestCase):
             files = sorted(p.name for p in work.iterdir())
             self.assertEqual(files, ["2024-01-02_03.04.05.jxl"])
             self.assertTrue((ignore / "x.jpg").exists())
-            for name in PIPELINE_ORDER + ["ignore", "logs"]:
-                self.assertTrue((root / name).is_dir(), name)
+            for name in PIPELINE_ORDER:
+                self.assertTrue((root / layout.PIPELINE_DIRS[name]).is_dir(), name)
+            self.assertTrue((root / layout.FOLDER_IGNORE).is_dir())
+            self.assertTrue((root / layout.FOLDER_LOGS).is_dir())
 
-            logs = list((root / "logs").glob("rename_jxl_opus_mkv_*.log"))
-            manifests = list((root / "logs").glob("rename_jxl_opus_mkv_*.jsonl"))
+            logs = list((root / layout.FOLDER_LOGS).glob("rename_jxl_opus_mkv_*.log"))
+            manifests = list((root / layout.FOLDER_LOGS).glob("rename_jxl_opus_mkv_*.jsonl"))
             self.assertTrue(logs)
             self.assertTrue(manifests)
             log_text = logs[0].read_text(encoding="utf-8")
@@ -204,14 +353,14 @@ class TestCli(unittest.TestCase):
     def test_dry_run_makes_no_changes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_jxl_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_jxl_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             rc = cli_main(root, ["--dry-run", "--no-color", "rename_jxl_opus_mkv"])
             self.assertEqual(rc, 0)
             self.assertEqual(sorted(p.name for p in work.iterdir()),
                              ["IMG_20240102_030405.jpg"])
-            self.assertFalse(list((root / "logs").glob("*.jsonl")))
+            self.assertFalse(list((root / layout.FOLDER_LOGS).glob("*.jsonl")))
 
     def test_unknown_folder(self):
         with tempfile.TemporaryDirectory() as td:
@@ -222,7 +371,7 @@ class TestCli(unittest.TestCase):
     def test_trash_keeps_sources(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_jxl_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_jxl_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             buf = io.StringIO()
@@ -233,12 +382,12 @@ class TestCli(unittest.TestCase):
             self.assertTrue((work / "2024-01-02_03.04.05.jxl").exists())
             self.assertEqual(sorted(p.name for p in work.iterdir()),
                              ["2024-01-02_03.04.05.jxl"])
-            self.assertTrue((root / "trash" / "2024-01-02_03.04.05.jpeg").exists())
+            self.assertTrue((root / layout.FOLDER_TRASH / "2024-01-02_03.04.05.jpeg").exists())
 
-    def test_lossy_enables_trash_by_default(self):
+    def test_lossy_deletes_source_by_default(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_jxl_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_jxl_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             rc = cli_main(root, ["--no-color", "--lossy", "--no-size-check",
@@ -246,19 +395,23 @@ class TestCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((work / "2024-01-02_03.04.05.jxl").exists())
             self.assertFalse((work / "2024-01-02_03.04.05.jpeg").exists())
-            self.assertTrue((root / "trash" / "2024-01-02_03.04.05.jpeg").exists())
+            self.assertFalse((root / layout.FOLDER_TRASH / "2024-01-02_03.04.05.jpeg").exists())
 
     def test_total_summary_printed(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename"
+            work = root / layout.PIPELINE_DIRS["rename"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(root, ["--no-color", "rename"])
             self.assertEqual(rc, 0)
-            self.assertIn("Итого за запуск", buf.getvalue())
+            text = buf.getvalue()
+            self.assertIn("Итого за запуск", text)
+            self.assertIn("пайплайн", text)
+            self.assertIn("Переименование (!03_rename)", text)
+            self.assertIn("Готово за", text)
 
 
 @unittest.skipUnless(which("ffmpeg") and which("cwebp"), "нужны ffmpeg и cwebp")
@@ -266,7 +419,7 @@ class TestCliWebp(unittest.TestCase):
     def test_end_to_end_webp_pipeline(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_webp_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_webp_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             rc = cli_main(root, ["--no-color", "rename_webp_opus_mkv"])
@@ -274,17 +427,37 @@ class TestCliWebp(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in work.iterdir()),
                              ["2024-01-02_03.04.05.webp"])
 
-    def test_lossy_webp_enables_trash(self):
+    def test_lossy_webp_deletes_source_by_default(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work = root / "rename_webp_opus_mkv"
+            work = root / layout.PIPELINE_DIRS["rename_webp_opus_mkv"]
             work.mkdir(parents=True)
             make_image(work / "IMG_20240102_030405.jpg")
             rc = cli_main(root, ["--no-color", "--lossy", "--no-size-check",
                                  "rename_webp_opus_mkv"])
             self.assertEqual(rc, 0)
             self.assertTrue((work / "2024-01-02_03.04.05.webp").exists())
-            self.assertTrue((root / "trash" / "2024-01-02_03.04.05.jpeg").exists())
+            self.assertFalse((root / layout.FOLDER_TRASH / "2024-01-02_03.04.05.jpeg").exists())
+
+
+class TestModuleEntry(unittest.TestCase):
+    """Точка входа `python3 -m vault_gates` (vault_gates/__main__.py)."""
+
+    def test_version(self):
+        res = subprocess.run([sys.executable, "-m", "vault_gates", "--version"],
+                             cwd=PROJECT_ROOT, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("vault_gates", res.stdout)
+
+    def test_cwd_is_dropbox_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}
+            res = subprocess.run(
+                [sys.executable, "-m", "vault_gates", "--dry-run", "--no-color", "rename"],
+                cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(list((root / layout.FOLDER_LOGS).glob("rename_*.log")))
 
 
 if __name__ == "__main__":

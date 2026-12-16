@@ -13,7 +13,7 @@ def make_log(tmp: Path, name: str = "test", manifest: bool = True) -> RunLog:
     log_dir = tmp / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = log_dir / f"{name}.jsonl" if manifest else None
-    return RunLog(log_dir / f"{name}.log", Console(no_color=True),
+    return RunLog(log_dir / f"{name}.log", Console(no_color=True, table_style="plain"),
                   manifest_path=manifest_path)
 
 

@@ -1,21 +1,29 @@
 # Логи и манифесты запусков
-logs/
+\!99_logs/
 
 # Папка игнорируемых файлов
-ignore/
+\!00_ignore/
 
-# Корзина исходников (--trash / --lossy)
-trash/
+# Корзина исходников (--trash / --trash-dir)
+\!98_trash/
 
 # Рабочие папки-«drop-box» (содержимое обрабатывается локально)
-rename/
-rename_jxl_opus_mkv/
-rename_webp_opus_mkv/
-photos_to_PDF/
+\!01_rename_jxl_opus_mkv/
+\!02_rename_webp_opus_mkv/
+\!03_rename/
+\!04_photos_to_PDF/
+\!05_rename_add_~/
+\!06_rename_remove_~/
 
 # Временные файлы конвертации
 .vtmp-*
+
+# Файл межпроцессной блокировки запуска (в корне drop-box)
+.vault_gates.lock
 *.tmp_compressed.mkv
+
+# Отчёты о дереве каталогов (Create_tree_report.sh)
+tree_*.txt
 
 # Медиафайлы (не коммитим исходники и результаты конвертации)
 

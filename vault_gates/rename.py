@@ -11,6 +11,7 @@ from typing import Optional
 
 from . import context, fsutil, metadata, naming, tools
 from .errors import Interrupted, RenameError
+from .logging_setup import reason_text
 from .models import Options, Stats
 
 HARD_WARNINGS = {"from_mtime", "time_zero", "future", "too_old", "epoch",
@@ -91,7 +92,7 @@ def plan_one(src: Path, opts: Options, log, exiftool_ok: bool,
     if n_dt:
         raw["name"] = (n_dt, n_ms)
 
-    chosen_key = next((k for k in ("exif", "name") if k in raw), None)
+    chosen_key: Optional[str] = next((k for k in ("exif", "name") if k in raw), None)
     fs_warn: list[str] = []
     if chosen_key is None:
         # ФС — только резервный источник: для обнаружения конфликтов
@@ -167,12 +168,12 @@ def resolve_target(src: Path, plan: Plan, opts: Options,
         mark = bool(canon.get("mark"))
         pos = "prefix" if canon.get("mark_at_prefix") else opts.mark_position
         ext_norm = canon.get("ext_norm") or naming.normalize_ext(naming.split_ext(src.name)[1])
-        counter = (canon.get("counter") or 0) + 1
-        while counter < 1_000_000:
-            cand = src.parent / naming.format_name(dt, ms, mark, counter, ext_norm, pos)
+        next_cnt = (canon.get("counter") or 0) + 1
+        while next_cnt < 1_000_000:
+            cand = src.parent / naming.format_name(dt, ms, mark, next_cnt, ext_norm, pos)
             if _is_free(cand, src, taken):
-                return cand, counter
-            counter += 1
+                return cand, next_cnt
+            next_cnt += 1
         raise RenameError(f"Не удалось подобрать имя для '{src}'")
 
     ext = plan.ext or naming.normalize_ext(naming.split_ext(src.name)[1])
@@ -314,7 +315,7 @@ def run(root: Path, opts: Options, log) -> Stats:
             raise Interrupted()
         if plan_error is not None:
             stats.fail += 1
-            log.error(f"Ошибка планирования '{src}': {plan_error}")
+            log.error(f"FAILED '{src}': ошибка планирования: {plan_error}")
             log.manifest({"src": str(src), "dst": None, "date": None, "ms": None,
                           "source": None, "warnings": [], "action": "failed"})
             continue
@@ -323,7 +324,7 @@ def run(root: Path, opts: Options, log) -> Stats:
                 continue
             if plan.action == "skip":
                 stats.skip += 1
-                log.file_info(f"Пропуск: '{src}' ({plan.reason})")
+                log.file_info(f"SKIPPED '{src}' ({reason_text(plan.reason)})")
                 if plan.reason == "no-date":
                     log.warn(f"Нет даты для '{src.name}' — пропуск")
                 log.manifest({"src": str(src), "dst": None,
@@ -336,7 +337,7 @@ def run(root: Path, opts: Options, log) -> Stats:
             warnings = list(plan.warnings)
             if dst is None:
                 stats.skip += 1
-                log.file_info(f"Пропуск: '{src}' (имя не меняется)")
+                log.file_info(f"SKIPPED '{src}' (имя не меняется)")
                 log.manifest({"src": str(src), "dst": None,
                               "date": _fmt_date(plan.date), "ms": plan.ms,
                               "source": plan.source, "warnings": warnings,
@@ -346,7 +347,7 @@ def run(root: Path, opts: Options, log) -> Stats:
                 warnings = _dedupe(warnings + ["collision_counter"])
 
             if opts.dry_run:
-                log.info(f"[dry-run] '{src.name}' -> '{dst.name}'")
+                log.info(f"PLAN '{src.name}' -> '{dst.name}' (dry-run)")
                 remember_rename(src, dst)
                 stats.ok += 1
                 continue
@@ -359,7 +360,7 @@ def run(root: Path, opts: Options, log) -> Stats:
                 dst, counter = resolve_target(src, plan, opts, names_in(src.parent))
                 if dst is None:
                     stats.skip += 1
-                    log.file_info(f"Пропуск: '{src}' (имя не меняется)")
+                    log.file_info(f"SKIPPED '{src}' (имя не меняется)")
                     log.manifest({"src": str(src), "dst": None,
                                   "date": _fmt_date(plan.date), "ms": plan.ms,
                                   "source": plan.source, "warnings": warnings,
@@ -370,7 +371,7 @@ def run(root: Path, opts: Options, log) -> Stats:
                 naming.rename_no_clobber(src, dst)
             remember_rename(src, dst)
             stats.ok += 1
-            log.file_info(f"Renamed: '{src}' -> '{dst}'")
+            log.file_info(f"RENAMED '{src}' -> '{dst}'")
             log.manifest({"src": str(src), "dst": str(dst),
                           "date": _fmt_date(plan.date), "ms": plan.ms,
                           "source": plan.source, "warnings": warnings,
@@ -380,12 +381,12 @@ def run(root: Path, opts: Options, log) -> Stats:
         except FileExistsError as exc:
             dir_names.pop(src.parent, None)
             stats.fail += 1
-            log.error(f"Не удалось переименовать '{src}': имя занято ({exc})")
+            log.error(f"FAILED '{src}': имя занято ({exc})")
             log.manifest({"src": str(src), "dst": None, "date": None, "ms": None,
                           "source": None, "warnings": [], "action": "failed"})
         except Exception as exc:
             stats.fail += 1
-            log.error(f"Ошибка переименования '{src}': {exc}")
+            log.error(f"FAILED '{src}': {exc}")
             log.manifest({"src": str(src), "dst": None, "date": None, "ms": None,
                           "source": None, "warnings": [], "action": "failed"})
     log.stat(f"Переименование ({root.name})", stats)

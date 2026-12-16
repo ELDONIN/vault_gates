@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from .. import context, fsutil, tools
 from ..errors import ConversionError, Interrupted
+from ..logging_setup import format_size, reason_text
 from ..models import Options, Stats
 
 
@@ -55,7 +56,7 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
     if dst != src and dst.exists() and not opts.overwrite:
         return skip_outcome(src, dst, "exists")
     if opts.dry_run:
-        log.info(f"[dry-run] '{src.name}' -> '{dst.name}'")
+        log.info(f"PLAN '{src.name}' -> '{dst.name}' (dry-run)")
         return Outcome(src, dst, "ok", "dry-run", src_size, 0)
 
     ctx = context.current()
@@ -87,7 +88,7 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
                 trashed = fsutil.remove_or_trash(src, opts.trash_dir)
                 if trashed is not None:
                     disposed = "trashed"
-                    log.file_info(f"В корзину: '{src}' -> '{trashed}'")
+                    log.file_info(f"TRASHED '{src}' -> '{trashed}'")
                 else:
                     disposed = "deleted"
             except OSError as exc:
@@ -165,11 +166,15 @@ def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
             elif out.disposed == "trashed":
                 stats.trashed += 1
             if out.reason != "dry-run":
-                log.file_info(f"OK: '{out.src}' -> '{out.dst}' ({out.src_size} -> {out.dst_size})")
+                sizes = f"{format_size(out.src_size)} -> {format_size(out.dst_size)}"
+                if out.src == out.dst:
+                    log.file_info(f"CONVERTED '{out.dst}' ({sizes})")
+                else:
+                    log.file_info(f"CONVERTED '{out.src}' -> '{out.dst}' ({sizes})")
         elif out.action == "skip":
             stats.skip += 1
-            log.file_info(f"Пропуск: '{out.src}' ({out.reason})")
+            log.file_info(f"SKIPPED '{out.src}' ({reason_text(out.reason)})")
         else:
             stats.fail += 1
-            log.error(f"Ошибка '{out.src}': {out.error or out.reason}")
+            log.error(f"FAILED '{out.src}': {out.error or reason_text(out.reason)}")
     return stats

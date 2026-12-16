@@ -10,6 +10,7 @@ from typing import Optional
 
 
 DEFAULT_MAX_JOBS = 4
+DEFAULT_LOG_MAX_SIZE = 50_000_000  # байт (50 МБ); 0 — без лимита
 
 
 @dataclass
@@ -30,6 +31,39 @@ class Stats:
         self.bytes_after += other.bytes_after
         self.deleted += other.deleted
         self.trashed += other.trashed
+
+    def as_dict(self) -> dict[str, int]:
+        """Счётчики в виде словаря (для JSONL-лога и сводной таблицы)."""
+        return {
+            "ok": self.ok,
+            "skip": self.skip,
+            "fail": self.fail,
+            "bytes_before": self.bytes_before,
+            "bytes_after": self.bytes_after,
+            "deleted": self.deleted,
+            "trashed": self.trashed,
+        }
+
+
+@dataclass
+class StageSummary:
+    """Итог одного этапа: подпись, счётчики и длительность."""
+
+    label: str
+    stats: Stats
+    sec: float = 0.0
+
+
+@dataclass
+class PipelineSummary:
+    """Итог одного пайплайна: счётчики, этапы, длительность и путь к логу."""
+
+    name: str
+    folder: Path
+    stats: Stats
+    stages: list[StageSummary] = field(default_factory=list)
+    sec: float = 0.0
+    log_path: Optional[Path] = None
 
 
 def disposal_note(stats: Stats) -> str:
@@ -62,8 +96,12 @@ class Options:
     log_dir: Optional[Path] = None
     log_level: str = "INFO"
     log_tool_output: str = "short"  # short | full
+    log_max_size: int = DEFAULT_LOG_MAX_SIZE  # лимит суммарного размера каталога логов, байт
+    log_format: str = "text"  # text | jsonl
+    table_style: str = "auto"  # auto | box | light | ascii | plain
     no_color: bool = False
     verbose: bool = False
+    quiet: bool = False
     debug: bool = False
     # этап переименования
     mark_policy: str = "low"

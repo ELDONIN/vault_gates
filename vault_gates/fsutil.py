@@ -9,23 +9,23 @@ import uuid
 from pathlib import Path
 from typing import Iterable, Optional
 
-from . import naming
+from . import layout, naming
 
-SKIP_DIRS = {"ignore", "logs", "trash"}
 TMP_PREFIX = ".vtmp-"
 
 
-def _skip_dir(name: str) -> bool:
-    return name.lower() in SKIP_DIRS or name.startswith(".")
+def is_skip_dir(name: str) -> bool:
+    """Служебная/скрытая папка: ignore/logs/trash (в т.ч. с префиксом !NN_)."""
+    return layout.is_skip_dir(name)
 
 
 def iter_files(root: Path, exts: Optional[Iterable[str]] = None,
                skip_substrings: tuple[str, ...] = ()) -> list[Path]:
-    """Рекурсивный обход с пропуском ignore/, logs/ и скрытых папок."""
+    """Рекурсивный обход с пропуском служебных (ignore/logs/trash) и скрытых папок."""
     wanted = {e.lower() for e in exts} if exts is not None else None
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not _skip_dir(d))
+        dirnames[:] = sorted(d for d in dirnames if not is_skip_dir(d))
         for fn in sorted(filenames):
             if fn.startswith(TMP_PREFIX):
                 continue

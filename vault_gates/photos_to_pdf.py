@@ -12,6 +12,7 @@ from typing import Optional
 
 from . import context, formats, fsutil, naming, tools
 from .errors import ConversionError, Interrupted
+from .logging_setup import format_size, reason_text
 from .models import Options, Stats, disposal_note
 
 PHOTO_EXTS = formats.PHOTO_PDF_EXTS
@@ -42,8 +43,7 @@ def _photos_in(directory: Path, log=None, check_apng: bool = True) -> list[Path]
 def _subdirs(root: Path) -> list[Path]:
     result: list[Path] = []
     for dirpath, dirnames, _files in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames
-                             if d.lower() not in fsutil.SKIP_DIRS and not d.startswith("."))
+        dirnames[:] = sorted(d for d in dirnames if not fsutil.is_skip_dir(d))
         for name in dirnames:
             result.append(Path(dirpath) / name)
     return result
@@ -103,26 +103,33 @@ def _make_pdf(photos: list[Path], dst: Path, opts: Options, log) -> None:
 def _process_target(photos: list[Path], dst: Path, opts: Options, log,
                     stats: Stats) -> bool:
     if dst.exists() and not opts.overwrite:
-        log.file_info(f"Пропуск: '{dst}' уже существует")
+        log.file_info(f"SKIPPED '{dst}' ({reason_text('exists')})")
         stats.skip += 1
         return False
     try:
         if opts.dry_run:
             names = ", ".join(p.name for p in photos)
-            log.info(f"[dry-run] PDF: '{dst.name}' <- {names}")
+            log.info(f"PLAN '{dst.name}' <- {names} (dry-run)")
             stats.ok += 1
             return False
         _make_pdf(photos, dst, opts, log)
         stats.ok += 1
-        suffix = f" ({len(photos)} фото)" if len(photos) > 1 else ""
-        log.info(f"Создан: {dst}{suffix}")
+        parts: list[str] = []
+        if len(photos) > 1:
+            parts.append(f"{len(photos)} фото")
+        try:
+            parts.append(format_size(dst.stat().st_size))
+        except OSError:
+            pass
+        suffix = f" ({', '.join(parts)})" if parts else ""
+        log.info(f"CREATED '{dst}'{suffix}")
         if not opts.keep_source:
             for photo in photos:
                 try:
                     trashed = fsutil.remove_or_trash(photo, opts.trash_dir)
                     if trashed is not None:
                         stats.trashed += 1
-                        log.file_info(f"В корзину: '{photo}' -> '{trashed}'")
+                        log.file_info(f"TRASHED '{photo}' -> '{trashed}'")
                     else:
                         stats.deleted += 1
                 except OSError as exc:
@@ -132,7 +139,7 @@ def _process_target(photos: list[Path], dst: Path, opts: Options, log,
         raise
     except Exception as exc:
         stats.fail += 1
-        log.error(f"Ошибка конвертации '{dst}': {exc}")
+        log.error(f"FAILED '{dst}': {exc}")
         return False
 
 
@@ -244,7 +251,7 @@ def run(root: Path, opts: Options, log) -> Stats:
             try:
                 if directory.exists() and not any(directory.iterdir()):
                     directory.rmdir()
-                    log.info(f"Удалена пустая папка: {directory}")
+                    log.file_info(f"RMDIR '{directory}'")
             except OSError:
                 pass
 
