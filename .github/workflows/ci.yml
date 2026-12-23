@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -36,8 +36,8 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           # без кэша pip: зависимостей у проекта нет, а параллельные джобы матрицы
           # конфликтуют за один и тот же ключ кэша (падение Post Run setup-python)
@@ -65,7 +65,7 @@ jobs:
           # ImageMagick по умолчанию может запрещать запись PDF (нужно для photos_to_pdf)
           sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' \
             /etc/ImageMagick-7/policy.xml || true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Check required tools are available
         run: |
           for t in ffmpeg ffprobe cjxl djxl jxlinfo cwebp dwebp magick img2pdf exiftool ultrahdr_app; do
