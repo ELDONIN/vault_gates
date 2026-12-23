@@ -10,11 +10,13 @@ from typing import Optional, Sequence
 
 from . import context
 from .errors import Interrupted, ToolMissingError
+from .runlog import LogSink
 
 TOOL_HINTS = {
     "exiftool": "perl-image-exiftool",
     "cjxl": "libjxl",
     "djxl": "libjxl",
+    "jxlinfo": "libjxl",
     "cwebp": "libwebp",
     "dwebp": "libwebp",
     "ffmpeg": "ffmpeg",
@@ -65,7 +67,8 @@ def tool_error(name: str, res: ToolResult) -> str:
     return msg
 
 
-def run_tool(cmd: Sequence[object], log=None, timeout: Optional[float] = None) -> ToolResult:
+def run_tool(cmd: Sequence[object], log: Optional[LogSink] = None,
+             timeout: Optional[float] = None) -> ToolResult:
     ctx = context.current()
     if ctx.cancelled:
         raise Interrupted()
@@ -76,7 +79,8 @@ def run_tool(cmd: Sequence[object], log=None, timeout: Optional[float] = None) -
         slots.release()
 
 
-def _run_tool_unlocked(ctx: context.RunContext, cmd: Sequence[object], log=None,
+def _run_tool_unlocked(ctx: context.RunContext, cmd: Sequence[object],
+                       log: Optional[LogSink] = None,
                        timeout: Optional[float] = None) -> ToolResult:
     argv = [str(c) for c in cmd]
     t0 = time.perf_counter()

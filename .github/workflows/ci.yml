@@ -4,16 +4,25 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install linters
-        run: python -m pip install --upgrade pip ruff mypy
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install pinned linters
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ruff==0.17.7" "mypy==1.14.1"
       - name: Ruff
         run: ruff check .
       - name: Mypy
@@ -21,33 +30,47 @@ jobs:
 
   unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Run tests without external tools
         run: |
           set -o pipefail
           python -m unittest discover -s tests -t . -v 2>&1 | tee test.log
-          skipped=$(grep -c "skipped" test.log || true)
-          echo "Skipped tests (no external tools): ${skipped}" | tee -a "$GITHUB_STEP_SUMMARY"
+          summary=$(grep -E '^(OK|FAILED)' test.log | tail -1 || true)
+          echo "Python ${{ matrix.python-version }}: ${summary}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   full:
     runs-on: ubuntu-latest
     container: archlinux:latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Install media tools
+      - name: Install media tools (и git для checkout)
         run: |
           pacman -Syu --noconfirm ffmpeg libjxl libwebp imagemagick img2pdf \
-            perl-image-exiftool python
+            perl-image-exiftool libultrahdr python git
           # ImageMagick по умолчанию может запрещать запись PDF (нужно для photos_to_pdf)
           sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' \
             /etc/ImageMagick-7/policy.xml || true
-      - name: Run full test suite
+      - uses: actions/checkout@v4
+      - name: Run full test suite (без неожиданных пропусков)
         run: |
           set -o pipefail
           python -m unittest discover -s tests -t . -v 2>&1 | tee test.log
-          skipped=$(grep -c "skipped" test.log || true)
-          echo "Skipped tests (full env): ${skipped}" | tee -a "$GITHUB_STEP_SUMMARY"
+          summary=$(grep -E '^(OK|FAILED)' test.log | tail -1)
+          echo "Полное окружение: ${summary}" | tee -a "$GITHUB_STEP_SUMMARY"
+          # в полном окружении все утилиты установлены: любой skip — сигнал,
+          # что тест молча не проверяется (например, забыли пакет)
+          if echo "$summary" | grep -q 'skipped='; then
+            echo "::error::В полном окружении есть пропущенные тесты: ${summary}"
+            exit 1
+          fi

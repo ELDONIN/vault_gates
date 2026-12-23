@@ -11,8 +11,9 @@ from typing import Optional
 
 from . import context, fsutil, metadata, naming, tools
 from .errors import Interrupted, RenameError
-from .logging_setup import reason_text
+from .report import reason_text
 from .models import Options, Stats
+from .runlog import LogSink
 
 HARD_WARNINGS = {"from_mtime", "time_zero", "future", "too_old", "epoch",
                  "conflict", "invalid_date"}
@@ -51,7 +52,7 @@ def _fmt_date(dt: Optional[datetime]) -> Optional[str]:
     return dt.strftime("%Y-%m-%d_%H:%M:%S") if dt else None
 
 
-def plan_one(src: Path, opts: Options, log, exiftool_ok: bool,
+def plan_one(src: Path, opts: Options, log: LogSink, exiftool_ok: bool,
              exif_map: Optional[dict[str, tuple[datetime, Optional[int]]]] = None,
              birth_map: Optional[dict[str, tuple[datetime, Optional[int]]]] = None
              ) -> Optional[Plan]:
@@ -221,7 +222,7 @@ def _wants_fs(src: Path, opts: Options, exiftool_ok: bool,
 
 
 def _collect_exif(files: list[Path], opts: Options,
-                  log) -> dict[str, tuple[datetime, Optional[int]]]:
+                  log: LogSink) -> dict[str, tuple[datetime, Optional[int]]]:
     """EXIF-даты пачками: один вызов exiftool на пачку изображений."""
     candidates = [p for p in files if _wants_exif(p, opts)]
     result: dict[str, tuple[datetime, Optional[int]]] = {}
@@ -233,7 +234,7 @@ def _collect_exif(files: list[Path], opts: Options,
     return result
 
 
-def _plan_safe(src: Path, opts: Options, log, exiftool_ok: bool,
+def _plan_safe(src: Path, opts: Options, log: LogSink, exiftool_ok: bool,
                exif_map: dict, birth_map: Optional[dict]
                ) -> tuple[Optional[Plan], Optional[str]]:
     try:
@@ -244,7 +245,7 @@ def _plan_safe(src: Path, opts: Options, log, exiftool_ok: bool,
         return None, str(exc)
 
 
-def _plan_all(files: list[Path], opts: Options, log, exiftool_ok: bool,
+def _plan_all(files: list[Path], opts: Options, log: LogSink, exiftool_ok: bool,
               exif_map: dict, birth_map: Optional[dict]
               ) -> list[tuple[Optional[Plan], Optional[str]]]:
     """Параллельно вычислить планы переименования (без изменения файлов)."""
@@ -279,7 +280,7 @@ def _plan_all(files: list[Path], opts: Options, log, exiftool_ok: bool,
     return plans
 
 
-def run(root: Path, opts: Options, log) -> Stats:
+def run(root: Path, opts: Options, log: LogSink) -> Stats:
     stats = Stats()
     log.stage(f"Этап переименования: {root.name}")
     exiftool_ok = tools.which("exiftool") is not None

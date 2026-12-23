@@ -26,6 +26,9 @@ MKV_INPUT_EXTS = {
     "mpg", "mpeg", "ts", "m2ts", "ogv", "3gp", "3g2",
 }
 PHOTO_PDF_EXTS = {"jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp"}
+# Фото для раскладки по EXIF в !05_jpeg_sort: только JPEG и JPEG XL,
+# остальные изображения и не-медиа попадают в not_jxl
+JPEG_SORT_PHOTO_EXTS = {"jpg", "jpeg", "jxl"}
 
 # Целевые расширения конвертации
 OUTPUT_EXTS = {"jxl", "webp", "opus", "mkv"}

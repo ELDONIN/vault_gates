@@ -66,6 +66,47 @@ class TestConvertOne(unittest.TestCase):
         self.assertFalse(src.exists())
         self.assertEqual((trash / "a.bin").read_bytes(), b"1234567890")
 
+    def test_skip_on_failure_returns_skip_with_reason(self):
+        src = self.work / "a.jxl"
+        src.write_bytes(b"data")
+        dst = self.work / "a.jpeg"
+
+        def build(tmp: Path) -> list:
+            return [sys.executable, "-c",
+                    "import sys; sys.stderr.write('no jpeg bitstream'); sys.exit(2)"]
+
+        out = runner.convert_one(src, dst, build, self.log, Options(),
+                                 skip_on_failure="no-jpeg-reconstruction")
+        self.assertEqual((out.action, out.reason), ("skip", "no-jpeg-reconstruction"))
+        self.assertEqual(out.error, "")
+        self.assertTrue(src.exists())
+        self.assertFalse(dst.exists())
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["a.jxl"])
+
+    def test_dry_run_does_not_count_bytes(self):
+        src = self.work / "a.bin"
+        src.write_bytes(b"1234567890")
+        dst = self.work / "a.out"
+        opts = Options(dry_run=True)
+        out = runner.convert_one(src, dst, lambda tmp: _write_cmd(tmp, 2), self.log, opts)
+        self.assertEqual((out.action, out.reason), ("ok", "dry-run"))
+        self.assertEqual((out.src_size, out.dst_size), (0, 0))
+        self.assertTrue(src.exists())
+        self.assertFalse(dst.exists())
+
+    def test_run_stage_dry_run_has_no_byte_stats(self):
+        src = self.work / "a.bin"
+        src.write_bytes(b"1234567890")
+        dst = self.work / "a.out"
+        opts = Options(dry_run=True)
+        stats = runner.run_stage(
+            [src],
+            lambda item: runner.convert_one(item, dst, lambda tmp: _write_cmd(tmp, 2),
+                                            self.log, opts),
+            opts, self.log, jobs=1)
+        self.assertEqual(stats.ok, 1)
+        self.assertEqual((stats.bytes_before, stats.bytes_after), (0, 0))
+
     def test_failed_conversion_reports_error(self):
         src = self.work / "a.bin"
         src.write_bytes(b"data")

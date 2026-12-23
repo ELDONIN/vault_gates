@@ -181,8 +181,8 @@ class TestUncertaintyCli(unittest.TestCase):
                 rc = cli_main(root, ["--no-color", "rename_add"])
             self.assertEqual(rc, 0)
             self.assertTrue((add_dir / "photo~.jpg").exists())
-            logs = list((root / layout.FOLDER_LOGS).glob("rename_add_~_*.log"))
-            manifests = list((root / layout.FOLDER_LOGS).glob("rename_add_~_*.jsonl"))
+            logs = list((root / layout.FOLDER_LOGS).glob("rename_add_~.log"))
+            manifests = list((root / layout.FOLDER_LOGS).glob("rename_add_~.jsonl"))
             self.assertTrue(logs)
             self.assertTrue(manifests)
 
@@ -194,7 +194,7 @@ class TestUncertaintyCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((remove_dir / "photo.jpg").exists())
             self.assertFalse((remove_dir / "photo~.jpg").exists())
-            self.assertTrue(list((root / layout.FOLDER_LOGS).glob("rename_remove_~_*.log")))
+            self.assertTrue((root / layout.FOLDER_LOGS / "rename_remove_~.log").exists())
 
     def test_cli_physical_folder_name(self):
         with tempfile.TemporaryDirectory() as td:

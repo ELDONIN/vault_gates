@@ -1,6 +1,10 @@
+import errno
 import random
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
+from unittest import mock
 
 from vault_gates import naming
 
@@ -131,6 +135,35 @@ class TestNaming(unittest.TestCase):
         for stage, exts in formats.STAGE_INPUTS.items():
             self.assertLessEqual(set(exts), formats.MEDIA_EXTS, stage)
         self.assertLessEqual(formats.OUTPUT_EXTS, formats.MEDIA_EXTS)
+
+
+class TestRenameNoClobber(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.dir = Path(self._td.name)
+
+    def _run_case(self):
+        src = self.dir / "src.jpg"
+        dst = self.dir / "dst.jpg"
+        src.write_bytes(b"new")
+        naming.rename_no_clobber(src, dst)
+        self.assertFalse(src.exists())
+        self.assertEqual(dst.read_bytes(), b"new")
+
+        src.write_bytes(b"other")
+        with self.assertRaises(FileExistsError):
+            naming.rename_no_clobber(src, dst)
+        self.assertEqual(dst.read_bytes(), b"new")
+        self.assertEqual(src.read_bytes(), b"other")
+
+    def test_hardlink_path(self):
+        self._run_case()
+
+    def test_fallback_without_hardlink(self):
+        with mock.patch.object(naming.os, "link",
+                               side_effect=OSError(errno.EXDEV, "no hardlink")):
+            self._run_case()
 
 
 if __name__ == "__main__":

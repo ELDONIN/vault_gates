@@ -1,14 +1,15 @@
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from vault_gates.logging_setup import (Console, LogQuota, RunLog, format_stage_table,
-                                       format_summary, reason_text)
+from vault_gates.logging_setup import (Console, RunLog, cleanup_legacy_logs,
+                                       format_stage_table, format_summary, reason_text)
 from vault_gates.models import Options, PipelineSummary, StageSummary, Stats
 
 
@@ -22,12 +23,12 @@ class TestLogging(unittest.TestCase):
 
     def _log(self, name="t", level="INFO", manifest=True,
              tool_output_full=False, verbose=False, log_format="text",
-             table_style="plain") -> RunLog:
+             table_style="plain", max_bytes=0) -> RunLog:
         return RunLog(self.log_dir / f"{name}.log",
                       Console(no_color=True, verbose=verbose, table_style=table_style),
                       manifest_path=(self.log_dir / f"{name}.jsonl") if manifest else None,
                       level=level, tool_output_full=tool_output_full,
-                      log_format=log_format)
+                      max_bytes=max_bytes, log_format=log_format)
 
     def test_level_filtering(self):
         with contextlib.redirect_stdout(io.StringIO()), \
@@ -67,6 +68,32 @@ class TestLogging(unittest.TestCase):
         log.file_info("x")
         log.close()
         log.close()
+
+    def test_tool_records_are_not_interleaved(self):
+        import threading
+        from vault_gates.tools import ToolResult
+        log = self._log()
+
+        def emit(tag: str) -> None:
+            for _ in range(15):
+                log.tool(ToolResult(rc=0, stdout=tag * 3, stderr="", sec=0.0, cmd=[tag]))
+
+        threads = [threading.Thread(target=emit, args=(tag,)) for tag in ("aaa", "bbb")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        log.close()
+        text = (self.log_dir / "t.log").read_text(encoding="utf-8")
+        lines = [line for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(lines) % 3, 0)
+        for start in range(0, len(lines), 3):
+            head, stdout_line, body = lines[start:start + 3]
+            match = re.search(r"\$ (\w+) ", head)
+            self.assertIsNotNone(match, head)
+            tag = match.group(1)
+            self.assertIn("stdout:", stdout_line)
+            self.assertEqual(body.strip(), tag * 3)
 
     def test_tool_output_truncated_for_success(self):
         from vault_gates.tools import ToolResult
@@ -198,12 +225,14 @@ class TestLogging(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             log = self._log()
-            log.begin_pipeline("rename", self.root / "!03_rename", Options(dry_run=True))
+            log.begin_pipeline("rename", self.root / "!03_rename", Options(dry_run=True),
+                               encoding="переименование (кодирования нет)")
             log.close()
         text = (self.log_dir / "t.log").read_text(encoding="utf-8")
         self.assertIn("vault_gates", text)
         self.assertIn("Пайплайн: rename", text)
         self.assertIn("Опции: dry_run=True", text)
+        self.assertIn("Кодирование: переименование (кодирования нет)", text)
         # отдельного заголовка пайплайна в консоли нет — название есть в таблице
         self.assertEqual(buf.getvalue(), "")
 
@@ -423,7 +452,7 @@ class TestLogging(unittest.TestCase):
         self.assertEqual(joined.count("\r\033[2K"), 2, repr(joined))
 
 
-class TestLogQuota(unittest.TestCase):
+class TestLogTruncation(unittest.TestCase):
     PREFIXES = ["rename"]
 
     def setUp(self):
@@ -432,74 +461,112 @@ class TestLogQuota(unittest.TestCase):
         self.log_dir = Path(self._td.name) / "logs"
         self.log_dir.mkdir()
 
-    def _file(self, name: str, size: int) -> Path:
-        path = self.log_dir / name
-        path.write_bytes(b"x" * size)
-        return path
+    def _log(self, name="t", max_bytes=0, log_format="text",
+             manifest=False) -> RunLog:
+        return RunLog(
+            self.log_dir / f"{name}.log", Console(no_color=True),
+            manifest_path=(self.log_dir / f"{name}.jsonl") if manifest else None,
+            max_bytes=max_bytes, log_format=log_format)
 
-    def test_prune_deletes_oldest_run_pairs(self):
-        old_log = self._file("rename_20240101_000000.log", 100)
-        old_man = self._file("rename_20240101_000000.jsonl", 100)
-        new_log = self._file("rename_20240102_000000.log", 100)
-        new_man = self._file("rename_20240102_000000.jsonl", 100)
-        quota = LogQuota(self.log_dir, 250, self.PREFIXES)
-        self.assertEqual(quota.prune(), 200)
-        self.assertFalse(old_log.exists())
-        self.assertFalse(old_man.exists())
-        self.assertTrue(new_log.exists())
-        self.assertTrue(new_man.exists())
+    def test_log_truncated_keeps_newest_records(self):
+        log = self._log(max_bytes=2000)
+        for i in range(40):
+            log.info(f"строка-{i:02d} " + "x" * 60)
+        log.close()
+        path = self.log_dir / "t.log"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("строка-39", text)
+        self.assertNotIn("строка-00", text)
+        self.assertIn("лог обрезан по лимиту", text)
+        self.assertLessEqual(path.stat().st_size, 2000)
+        lines = text.splitlines()
+        self.assertTrue(all(line.startswith("[") or line.startswith("    ")
+                            for line in lines))
 
-    def test_prune_ignores_foreign_files(self):
-        foreign_log = self._file("notes.log", 500)
-        foreign_other = self._file("rename_20240101_000000.txt", 500)
-        quota = LogQuota(self.log_dir, 10, self.PREFIXES)
-        quota.prune()
-        self.assertTrue(foreign_log.exists())
-        self.assertTrue(foreign_other.exists())
+    def test_multiline_record_not_cut_in_half(self):
+        log = self._log(max_bytes=800)
+        for i in range(20):
+            log.info(f"запись-{i:02d}\nстрока A {i}\nстрока B {i}")
+        log.close()
+        text = (self.log_dir / "t.log").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertTrue(lines)
+        self.assertTrue(lines[0].startswith("["), lines[0])
+        self.assertTrue(all(line.startswith("[") or line.startswith("    ")
+                            for line in lines))
+        self.assertIn("строка B 19", text)
 
-    def test_account_prunes_oldest_before_overflow(self):
-        old = self._file("rename_20240101_000000.log", 100)
-        quota = LogQuota(self.log_dir, 150, self.PREFIXES)
-        current = self.log_dir / "rename_20240102_000000.log"
-        self.assertTrue(quota.account(current, 60))
-        self.assertFalse(old.exists())
+    def test_no_truncation_without_limit(self):
+        log = self._log(max_bytes=0)
+        for i in range(40):
+            log.info(f"строка-{i:02d} " + "x" * 60)
+        log.close()
+        text = (self.log_dir / "t.log").read_text(encoding="utf-8")
+        self.assertIn("строка-00", text)
+        self.assertIn("строка-39", text)
+        self.assertNotIn("лог обрезан", text)
 
-    def test_account_keeps_protected_files_and_reports_excess(self):
-        old = self._file("rename_20240101_000000.log", 80)
-        quota = LogQuota(self.log_dir, 100, self.PREFIXES)
-        current = self.log_dir / "rename_20240102_000000.log"
-        self.assertTrue(quota.account(current, 60))
-        self.assertFalse(old.exists())
-        self.assertFalse(quota.account(current, 60))
-        self.assertFalse(quota.account(current, 60))
+    def test_jsonl_log_truncation_keeps_valid_records(self):
+        log = self._log(name="j", max_bytes=2000, log_format="jsonl")
+        for i in range(40):
+            log.info(f"rec-{i:02d} " + "y" * 60)
+        log.close()
+        text = (self.log_dir / "j.log").read_text(encoding="utf-8")
+        records = [json.loads(line) for line in text.splitlines()]
+        msgs = [r["msg"] for r in records]
+        self.assertTrue(any("rec-39" in m for m in msgs))
+        self.assertFalse(any("rec-00" in m for m in msgs))
+        self.assertTrue(any("лог обрезан по лимиту" in m for m in msgs))
 
-    def test_disabled_with_zero_limit(self):
-        old = self._file("rename_20240101_000000.log", 1000)
-        quota = LogQuota(self.log_dir, 0, self.PREFIXES)
-        self.assertFalse(quota.enabled)
-        self.assertEqual(quota.prune(), 1000)
-        self.assertTrue(quota.account(self.log_dir / "rename_20240102_000000.log", 10_000))
-        self.assertTrue(old.exists())
+    def test_manifest_truncated_without_marker(self):
+        log = self._log(name="m", max_bytes=2000, manifest=True)
+        for i in range(30):
+            log.manifest({"src": f"src-{i:02d}", "action": "renamed",
+                          "pad": "z" * 40})
+        log.close()
+        text = (self.log_dir / "m.jsonl").read_text(encoding="utf-8")
+        records = [json.loads(line) for line in text.splitlines()]
+        srcs = [r["src"] for r in records]
+        self.assertIn("src-29", srcs)
+        self.assertNotIn("src-00", srcs)
+        # маркер в манифест не пишется: все строки — записи схемы {src, action}
+        self.assertTrue(all("action" in r for r in records))
 
-    def test_runlog_quota_prunes_old_and_keeps_writing_current(self):
-        old = self._file("t_20240101_000000.log", 400)
-        quota = LogQuota(self.log_dir, 300, ["t"])
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            log = RunLog(self.log_dir / "t_20240102_000000.log", Console(no_color=True),
-                         manifest_path=self.log_dir / "t_20240102_000000.jsonl",
-                         quota=quota)
-            log.info("a" * 200)
-            log.manifest({"src": "b" * 200})
-            log.info("c" * 200)
+    def test_oversized_record_is_written_then_trimmed(self):
+        log = self._log(max_bytes=200)
+        log.info("A" * 500)
+        log.close()
+        self.assertIn("A" * 500, (self.log_dir / "t.log").read_text(encoding="utf-8"))
+        log = self._log(max_bytes=200)
+        log.info("tail-visible")
+        log.close()
+        text = (self.log_dir / "t.log").read_text(encoding="utf-8")
+        self.assertIn("tail-visible", text)
+        self.assertNotIn("A" * 500, text)
+
+    def test_runs_append_to_fixed_file(self):
+        for marker in ("первый", "второй"):
+            log = self._log()
+            log.info(marker)
             log.close()
-        self.assertFalse(old.exists())
-        text = (self.log_dir / "t_20240102_000000.log").read_text(encoding="utf-8")
-        self.assertIn("a" * 200, text)
-        self.assertIn("c" * 200, text)
-        manifest = (self.log_dir / "t_20240102_000000.jsonl").read_text(encoding="utf-8")
-        self.assertIn("b" * 200, manifest)
-        self.assertEqual(err.getvalue().count("Достигнут лимит каталога логов"), 1)
+        text = (self.log_dir / "t.log").read_text(encoding="utf-8")
+        self.assertIn("первый", text)
+        self.assertIn("второй", text)
+
+    def test_cleanup_legacy_logs(self):
+        legacy_log = self.log_dir / "rename_20240101_000000.log"
+        legacy_manifest = self.log_dir / "rename_20240101_000000_2.jsonl"
+        foreign = self.log_dir / "notes.log"
+        other = self.log_dir / "rename_20240101_000000.txt"
+        for path in (legacy_log, legacy_manifest, foreign, other):
+            path.write_text("x", encoding="utf-8")
+        removed = cleanup_legacy_logs(self.log_dir, self.PREFIXES)
+        self.assertEqual(sorted(p.name for p in removed),
+                         [legacy_log.name, legacy_manifest.name])
+        self.assertFalse(legacy_log.exists())
+        self.assertFalse(legacy_manifest.exists())
+        self.assertTrue(foreign.exists())
+        self.assertTrue(other.exists())
 
 
 if __name__ == "__main__":

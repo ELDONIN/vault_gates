@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
 from .. import formats, fsutil, tools
 from ..models import Options, Stats
+from ..runlog import LogSink
 from . import runner
 
 INPUT_EXTS = formats.MKV_INPUT_EXTS
+
+# Кодеки субтитров, которые matroska принимает «как есть» (-c:s copy)
+SUB_COPY_OK = {
+    "subrip", "srt", "ass", "ssa", "webvtt",
+    "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle",
+}
 
 
 def discover(root: Path) -> list[Path]:
@@ -22,15 +30,40 @@ def required_tools(root: Path, opts: Options,
     return {"ffmpeg", "ffprobe"} if sources else set()
 
 
-def _audio_is_opus(src: Path, log) -> bool:
+def _probe_streams(src: Path, log: LogSink) -> dict[str, list[str]]:
+    """Кодеки потоков файла одним вызовом ffprobe; пустой словарь при сбое."""
     res = tools.run_tool(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0",
-         "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(src)],
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+         "-of", "json", str(src)],
         log=log, timeout=120.0)
     if res.rc != 0:
-        return False
-    rows = [r.strip() for r in res.stdout.splitlines() if r.strip()]
-    return bool(rows) and rows[0] == "opus"
+        return {}
+    try:
+        payload = json.loads(res.stdout or "")
+    except ValueError:
+        return {}
+    streams = payload.get("streams") if isinstance(payload, dict) else None
+    codecs: dict[str, list[str]] = {"video": [], "audio": [], "subtitle": []}
+    for item in streams if isinstance(streams, list) else []:
+        if not isinstance(item, dict):
+            continue
+        ctype = item.get("codec_type")
+        cname = item.get("codec_name")
+        if ctype in codecs and isinstance(cname, str):
+            codecs[ctype].append(cname)
+    return codecs
+
+
+def _already_target(probe: dict[str, list[str]]) -> bool:
+    """Видео уже HEVC и первая аудиодорожка уже Opus — перекодировать нечего."""
+    videos = probe.get("video") or []
+    audios = probe.get("audio") or []
+    return videos[:1] == ["hevc"] and audios[:1] == ["opus"]
+
+
+def _subs_copy_ok(probe: dict[str, list[str]]) -> bool:
+    """Все дорожки субтитров совместимы с `-c:s copy` в matroska."""
+    return all(codec in SUB_COPY_OK for codec in (probe.get("subtitle") or []))
 
 
 def _build_cmd(src: Path, tmp: Path, opts: Options, subs_copy: bool = True) -> list:
@@ -53,7 +86,7 @@ def _looks_like_subtitle_error(text: str) -> bool:
     return any(key in low for key in ("subtitle", "tx3g", "mov_text"))
 
 
-def run(root: Path, opts: Options, log) -> Stats:
+def run(root: Path, opts: Options, log: LogSink) -> Stats:
     log.stage("Этап: видео → MKV/HEVC/Opus")
     files = discover(root)
     need = required_tools(root, opts, files)
@@ -63,13 +96,17 @@ def run(root: Path, opts: Options, log) -> Stats:
 
     def worker(src: Path) -> runner.Outcome:
         dst = src.with_suffix(".mkv")
-        if src.suffix.lower() == ".mkv" and _audio_is_opus(src, log):
+        probe = _probe_streams(src, log)
+        if src.suffix.lower() == ".mkv" and _already_target(probe):
             return runner.skip_outcome(src, dst, "audio-already-opus")
+        subs_copy = _subs_copy_ok(probe)
+        if not subs_copy:
+            log.warn(f"Субтитры '{src}' несовместимы с copy — перекодирование в SRT")
         out = runner.convert_one(
-            src, dst, lambda tmp: _build_cmd(src, tmp, opts), log, opts,
-            size_check=not opts.no_size_check, preserve_mtime=True,
+            src, dst, lambda tmp: _build_cmd(src, tmp, opts, subs_copy=subs_copy),
+            log, opts, size_check=not opts.no_size_check, preserve_mtime=True,
             allow_inplace=True)
-        if out.action == "fail" and _looks_like_subtitle_error(out.error):
+        if out.action == "fail" and subs_copy and _looks_like_subtitle_error(out.error):
             log.warn(f"Субтитры '{src}' несовместимы с copy — перекодирование в SRT")
             out = runner.convert_one(
                 src, dst, lambda tmp: _build_cmd(src, tmp, opts, subs_copy=False),

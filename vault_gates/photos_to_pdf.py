@@ -10,25 +10,19 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from . import context, formats, fsutil, naming, tools
+from . import context, formats, fsutil, hdr, naming, tools
 from .errors import ConversionError, Interrupted
-from .logging_setup import format_size, reason_text
+from .report import format_size, reason_text
 from .models import Options, Stats, disposal_note
+from .runlog import LogSink
 
 PHOTO_EXTS = formats.PHOTO_PDF_EXTS
 
 
-def _photos_in(directory: Path, log=None, check_apng: bool = True) -> list[Path]:
+def _photos_in(directory: Path, log: Optional[LogSink] = None,
+               check_apng: bool = True) -> list[Path]:
     result: list[Path] = []
-    try:
-        entries = sorted(directory.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return result
-    for path in entries:
-        if path.name.startswith(fsutil.TMP_PREFIX):
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in fsutil.iter_dir_files(directory):
         _stem, ext = naming.split_ext(path.name)
         if not ext or ext.lower() not in PHOTO_EXTS:
             continue
@@ -40,68 +34,101 @@ def _photos_in(directory: Path, log=None, check_apng: bool = True) -> list[Path]
     return result
 
 
-def _subdirs(root: Path) -> list[Path]:
-    result: list[Path] = []
-    for dirpath, dirnames, _files in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not fsutil.is_skip_dir(d))
-        for name in dirnames:
-            result.append(Path(dirpath) / name)
-    return result
-
-
 def required_tools(root: Path, opts: Options) -> set[str]:
-    has_photos = (bool(_photos_in(root, check_apng=False))
-                  or any(bool(_photos_in(d, check_apng=False)) for d in _subdirs(root)))
-    if not has_photos:
+    """Утилиты этапа, включая HDR-ветки (тонмаппинг, Ultra HDR)."""
+    photos = _photos_in(root, check_apng=False)
+    for directory in fsutil.iter_subdirs(root):
+        photos.extend(_photos_in(directory, check_apng=False))
+    if not photos:
         return set()
     need = {"magick"}
     if opts.no_compress:
         need.add("img2pdf")
+    infos = hdr.classify_batch(photos)
+    if any(info.is_hdr for info in infos.values()):
+        need.add("ffmpeg")
+    if any(info.kind == hdr.KIND_ULTRA_HDR for info in infos.values()):
+        need.add(hdr.UHDR_CAPABILITY)
     return need
 
 
-def _make_pdf(photos: list[Path], dst: Path, opts: Options, log) -> None:
-    if opts.no_compress:
-        tmpdir = Path(tempfile.mkdtemp(prefix=f"{fsutil.TMP_PREFIX}pdf-", dir=str(dst.parent)))
-        try:
-            normalized: list[Path] = []
-            for i, photo in enumerate(photos):
-                out = tmpdir / f"{i:03d}.png"
-                res = tools.run_tool(["magick", str(photo), "-auto-orient", str(out)], log=log)
-                if res.rc != 0 or not out.exists() or out.stat().st_size == 0:
-                    raise ConversionError(tools.tool_error("magick", res))
-                normalized.append(out)
-            tmp = fsutil.temp_path_for(dst)
-            try:
-                res = tools.run_tool(
-                    ["img2pdf", *[str(p) for p in normalized], "-o", str(tmp)], log=log)
-                if res.rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-                    raise ConversionError(tools.tool_error("img2pdf", res))
-                os.replace(tmp, dst)
-            except Exception:
-                tmp.unlink(missing_ok=True)
-                raise
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        return
+def _tone_mapped_sources(photos: list[Path], dst: Path, log: LogSink,
+                         infos: dict[str, hdr.HdrInfo]) -> tuple[list[Path], Optional[Path]]:
+    """Заменить HDR-фото на тонмапнутые SDR-PNG (временный каталог рядом с dst).
 
-    tmp = fsutil.temp_path_for(dst)
+    PDF не умеет HDR: фото с картой усиления (Ultra HDR) и HDR-пиксели
+    тонмапятся в SDR, в лог пишется предупреждение.
+    """
+    pairs = [(p, infos.get(str(p), hdr.HdrInfo())) for p in photos]
+    hdr_photos = [(p, info) for p, info in pairs if info.is_hdr]
+    if not hdr_photos:
+        return list(photos), None
+    tone_dir = Path(tempfile.mkdtemp(prefix=f"{fsutil.TMP_PREFIX}pdfhdr-", dir=str(dst.parent)))
     try:
-        cmd = ["magick", *[str(p) for p in photos], "-auto-orient"]
-        if opts.resize:
-            cmd += ["-resize", f"{opts.resize}>"]
-        cmd += ["-quality", str(opts.pdf_quality), str(tmp)]
-        res = tools.run_tool(cmd, log=log)
-        if res.rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-            raise ConversionError(tools.tool_error("magick", res))
-        os.replace(tmp, dst)
+        replacement: dict[Path, Path] = {}
+        for index, (photo, info) in enumerate(hdr_photos):
+            out = tone_dir / f"{index:03d}.png"
+            hdr.tonemap_to_srgb_png(photo, info, out, log)
+            log.warn(f"HDR → SDR (тонмаппинг): '{photo}' — {info.detail}; "
+                     "в PDF HDR не сохраняется")
+            replacement[photo] = out
     except Exception:
-        tmp.unlink(missing_ok=True)
+        shutil.rmtree(tone_dir, ignore_errors=True)
         raise
+    return [replacement.get(p, p) for p in photos], tone_dir
 
 
-def _process_target(photos: list[Path], dst: Path, opts: Options, log,
-                    stats: Stats) -> bool:
+def _make_pdf(photos: list[Path], dst: Path, opts: Options, log: LogSink,
+              infos: Optional[dict[str, hdr.HdrInfo]] = None) -> None:
+    sources, tone_dir = _tone_mapped_sources(photos, dst, log, infos or {})
+    try:
+        if opts.no_compress:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{fsutil.TMP_PREFIX}pdf-",
+                                           dir=str(dst.parent)))
+            try:
+                normalized: list[Path] = []
+                for i, photo in enumerate(sources):
+                    out = tmpdir / f"{i:03d}.png"
+                    res = tools.run_tool(["magick", str(photo), "-auto-orient", str(out)],
+                                         log=log)
+                    if res.rc != 0 or not out.exists() or out.stat().st_size == 0:
+                        raise ConversionError(tools.tool_error("magick", res))
+                    normalized.append(out)
+                tmp = fsutil.temp_path_for(dst)
+                try:
+                    res = tools.run_tool(
+                        ["img2pdf", *[str(p) for p in normalized], "-o", str(tmp)], log=log)
+                    if res.rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+                        raise ConversionError(tools.tool_error("img2pdf", res))
+                    os.replace(tmp, dst)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            return
+
+        tmp = fsutil.temp_path_for(dst)
+        try:
+            cmd = ["magick", *[str(p) for p in sources], "-auto-orient"]
+            if opts.resize:
+                cmd += ["-resize", f"{opts.resize}>"]
+            cmd += ["-quality", str(opts.pdf_quality), str(tmp)]
+            res = tools.run_tool(cmd, log=log)
+            if res.rc != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+                raise ConversionError(tools.tool_error("magick", res))
+            os.replace(tmp, dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    finally:
+        if tone_dir is not None:
+            shutil.rmtree(tone_dir, ignore_errors=True)
+
+
+def _process_target(photos: list[Path], dst: Path, opts: Options, log: LogSink,
+                    stats: Stats,
+                    infos: Optional[dict[str, hdr.HdrInfo]] = None) -> bool:
     if dst.exists() and not opts.overwrite:
         log.file_info(f"SKIPPED '{dst}' ({reason_text('exists')})")
         stats.skip += 1
@@ -112,7 +139,7 @@ def _process_target(photos: list[Path], dst: Path, opts: Options, log,
             log.info(f"PLAN '{dst.name}' <- {names} (dry-run)")
             stats.ok += 1
             return False
-        _make_pdf(photos, dst, opts, log)
+        _make_pdf(photos, dst, opts, log, infos)
         stats.ok += 1
         parts: list[str] = []
         if len(photos) > 1:
@@ -151,40 +178,23 @@ def _group_by_stem(photos: list[Path]) -> dict[str, list[Path]]:
     return groups
 
 
-def _dst_key(dst: Path) -> str:
-    return os.path.normcase(os.path.abspath(str(dst)))
-
-
-def _free_pdf_name(dst: Path, taken: set[str]) -> Path:
-    """Свободное имя вида <stem>_001.pdf (не занято заданиями и не существует на диске)."""
-    stem = dst.stem
-    suffix = dst.suffix or ".pdf"
-    counter = 1
-    while counter < 1_000_000:
-        candidate = dst.with_name(f"{stem}_{counter:03d}{suffix}")
-        if _dst_key(candidate) not in taken and not candidate.exists():
-            return candidate
-        counter += 1
-    return dst
-
-
-def _build_tasks(root: Path, log) -> list[tuple[list[Path], Path, Optional[Path]]]:
+def _build_tasks(root: Path, log: LogSink) -> list[tuple[list[Path], Path, Optional[Path]]]:
     """Собрать задания: (фото, целевой PDF, папка для уборки или None)."""
     tasks: list[tuple[list[Path], Path, Optional[Path]]] = []
     seen_dst: set[str] = set()
 
     def add_task(photos: list[Path], dst: Path, directory: Optional[Path]) -> None:
         chosen = dst
-        if _dst_key(dst) in seen_dst:
-            chosen = _free_pdf_name(dst, seen_dst)
+        if fsutil.path_key(dst) in seen_dst:
+            chosen = fsutil.free_name(dst, seen_dst)
             log.warn(f"Конфликт имени PDF: '{dst}' уже занят — используется '{chosen}'")
-        seen_dst.add(_dst_key(chosen))
+        seen_dst.add(fsutil.path_key(chosen))
         tasks.append((photos, chosen, directory))
 
     for stem, photos in sorted(_group_by_stem(_photos_in(root, log)).items()):
         add_task(photos, root / f"{stem}.pdf", None)
 
-    subdirs = sorted(_subdirs(root),
+    subdirs = sorted(fsutil.iter_subdirs(root),
                      key=lambda p: (-len(p.relative_to(root).parts), str(p)))
     for directory in subdirs:
         photos = _photos_in(directory, log)
@@ -194,7 +204,7 @@ def _build_tasks(root: Path, log) -> list[tuple[list[Path], Path, Optional[Path]
     return tasks
 
 
-def run(root: Path, opts: Options, log) -> Stats:
+def run(root: Path, opts: Options, log: LogSink) -> Stats:
     log.stage("Этап: фото → PDF")
     stats = Stats()
     tasks = _build_tasks(root, log)
@@ -204,6 +214,15 @@ def run(root: Path, opts: Options, log) -> Stats:
         if opts.no_compress:
             need.add("img2pdf")
         tools.require_tools(sorted(need))
+
+    all_photos = [photo for photos, _dst, _directory in tasks for photo in photos]
+    infos = hdr.classify_batch(all_photos, log)
+    hdr_need: set[str] = set()
+    if any(info.is_hdr for info in infos.values()):
+        hdr_need.add("ffmpeg")
+    if any(info.kind == hdr.KIND_ULTRA_HDR for info in infos.values()):
+        hdr_need.add(hdr.UHDR_CAPABILITY)
+    hdr.require_capabilities(hdr_need)
 
     if not tasks:
         log.stat(f"photos_to_PDF ({root.name})", stats)
@@ -222,7 +241,7 @@ def run(root: Path, opts: Options, log) -> Stats:
         if context.current().cancelled:
             raise Interrupted()
         local = Stats()
-        ok = _process_target(photos, dst, opts, log, local)
+        ok = _process_target(photos, dst, opts, log, local, infos)
         with lock:
             done += 1
             log.progress(done, total, dst.name)

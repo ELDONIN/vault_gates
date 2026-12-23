@@ -13,6 +13,7 @@ from typing import Optional, Sequence
 from . import context, naming, tools
 from .errors import Interrupted
 from .models import DateGuess
+from .runlog import LogSink
 
 PROBE_TIMEOUT = 120.0
 STAT_BATCH_SIZE = 200
@@ -76,7 +77,8 @@ def _date_from_payload(data: dict) -> Optional[tuple[datetime, Optional[int]]]:
 
 
 def exif_guess_batch(paths: Sequence[Path],
-                     log=None) -> dict[str, tuple[datetime, Optional[int]]]:
+                     log: Optional[LogSink] = None
+                     ) -> dict[str, tuple[datetime, Optional[int]]]:
     """Даты из EXIF для пачки файлов одним вызовом exiftool.
 
     Возвращает словарь {str(путь): (datetime, ms)} только для файлов,
@@ -118,9 +120,64 @@ def exif_guess_batch(paths: Sequence[Path],
     return result
 
 
-def exif_guess(path: Path, log=None) -> Optional[tuple[datetime, Optional[int]]]:
+def exif_guess(path: Path, log: Optional[LogSink] = None
+               ) -> Optional[tuple[datetime, Optional[int]]]:
     """Дата из EXIF через exiftool -j -n. None, если exiftool нет или дат нет."""
     return exif_guess_batch([path], log=log).get(str(path))
+
+
+# Служебные ключи ответа exiftool -j (не теги EXIF)
+_EXIF_PROBE_SERVICE_KEYS = {"SourceFile", "ExifToolVersion", "Warning", "Error"}
+
+
+def exif_present_batch(paths: Sequence[Path], log: Optional[LogSink] = None) -> set[str]:
+    """Пути (str) файлов, у которых exiftool видит EXIF-метаданные (`-EXIF:all`).
+
+    Файлы без EXIF дают в ответе exiftool только `SourceFile`; наличие любого
+    другого поля означает, что группа EXIF непуста. Отсутствие exiftool —
+    пустое множество.
+    """
+    found: set[str] = set()
+    if not paths or tools.which("exiftool") is None:
+        return found
+    for start in range(0, len(paths), STAT_BATCH_SIZE):
+        if context.current().cancelled:
+            raise Interrupted()
+        chunk = paths[start:start + STAT_BATCH_SIZE]
+        cmd = ["exiftool", "-j", "-q", "-q", "-EXIF:all", "--",
+               *[str(p) for p in chunk]]
+        try:
+            res = tools.run_tool(cmd, log=log, timeout=PROBE_TIMEOUT)
+        except Interrupted:
+            raise
+        except Exception as exc:
+            # сбой одной пачки не должен отбрасывать остальные файлы:
+            # пропускаем её и продолжаем проверку
+            if log is not None:
+                log.warn(f"Не удалось проверить EXIF у пачки файлов: {exc}")
+            continue
+        if not res.stdout.strip():
+            continue
+        try:
+            payload = json.loads(res.stdout)
+        except ValueError:
+            continue
+        if not isinstance(payload, list):
+            continue
+        by_key = {str(p): str(p) for p in chunk}
+        by_abspath = {os.path.abspath(str(p)): str(p) for p in chunk}
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            source = item.get("SourceFile")
+            if not isinstance(source, str):
+                continue
+            key = by_key.get(source) or by_abspath.get(os.path.abspath(source))
+            if key is None:
+                continue
+            if any(k not in _EXIF_PROBE_SERVICE_KEYS for k in item):
+                found.add(key)
+    return found
 
 
 _STAT_RE = re.compile(
@@ -150,7 +207,8 @@ def _ms_first3(ns: int) -> Optional[int]:
     return val if val > 0 else None
 
 
-def _birthtime_linux(path: Path, log=None) -> tuple[Optional[datetime], Optional[int]]:
+def _birthtime_linux(path: Path, log: Optional[LogSink] = None
+                     ) -> tuple[Optional[datetime], Optional[int]]:
     if tools.which("stat") is None:
         return None, None
     try:
@@ -180,7 +238,7 @@ def _parse_birthtime_output(text: str) -> dict[str, tuple[datetime, Optional[int
     return result
 
 
-def birthtime_batch(paths: Sequence[Path], log=None
+def birthtime_batch(paths: Sequence[Path], log: Optional[LogSink] = None
                     ) -> Optional[dict[str, tuple[datetime, Optional[int]]]]:
     """Время создания (birthtime) пачкой одним вызовом GNU stat.
 
@@ -212,7 +270,7 @@ def birthtime_batch(paths: Sequence[Path], log=None
     return result
 
 
-def fs_guess(path: Path, log=None,
+def fs_guess(path: Path, log: Optional[LogSink] = None,
              birth_map: Optional[dict[str, tuple[datetime, Optional[int]]]] = None
              ) -> Optional[DateGuess]:
     """Дата по метаданным ФС: более ранняя из создания и изменения.

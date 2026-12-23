@@ -10,7 +10,9 @@ from typing import Optional
 
 
 DEFAULT_MAX_JOBS = 4
-DEFAULT_LOG_MAX_SIZE = 50_000_000  # байт (50 МБ); 0 — без лимита
+DEFAULT_LOG_MAX_SIZE = 50_000_000  # байт на один лог-файл (50 МБ); 0 — без лимита
+DEFAULT_JXL_DISTANCE = 1.0  # JXL lossy по умолчанию: визуально lossless (d=1)
+DEFAULT_WEBP_LOSSY_QUALITY = 90  # WebP lossy по умолчанию (при --lossy без -q)
 
 
 @dataclass
@@ -96,7 +98,7 @@ class Options:
     log_dir: Optional[Path] = None
     log_level: str = "INFO"
     log_tool_output: str = "short"  # short | full
-    log_max_size: int = DEFAULT_LOG_MAX_SIZE  # лимит суммарного размера каталога логов, байт
+    log_max_size: int = DEFAULT_LOG_MAX_SIZE  # лимит размера одного лог-файла, байт (обрезка хвоста)
     log_format: str = "text"  # text | jsonl
     table_style: str = "auto"  # auto | box | light | ascii | plain
     no_color: bool = False
@@ -109,9 +111,10 @@ class Options:
     future_skew_hours: float = 24.0
     min_date: datetime = field(default_factory=lambda: datetime(1990, 1, 1))
     # изображения
-    lossy: bool = False
-    quality: int = 90
-    distance: Optional[float] = None
+    jxl_lossy: bool = True  # JPEG XL по умолчанию кодируется с потерями (d=1)
+    webp_lossy: bool = False  # WebP по умолчанию без потерь
+    quality: Optional[int] = None  # явный -q; None — дефолт этапа
+    distance: Optional[float] = None  # явный -d; None — дефолт JXL (d=1)
     effort: int = 7
     no_lossless_jpeg: bool = False
     webp_z: int = 6

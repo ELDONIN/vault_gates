@@ -8,8 +8,9 @@ from typing import Optional
 
 from . import context, fsutil, naming
 from .errors import Interrupted
-from .logging_setup import reason_text
+from .report import reason_text
 from .models import Options, Stats
+from .runlog import LogSink
 
 _COUNTER_RE = re.compile(r"(_\d{3,})$")
 
@@ -84,7 +85,7 @@ def _remove_mark(name: str) -> tuple[Optional[str], str]:
     return clean, "remove-mark"
 
 
-def _run(root: Path, opts: Options, log, mode: str) -> Stats:
+def _run(root: Path, opts: Options, log: LogSink, mode: str) -> Stats:
     stats = Stats()
     title = "Этап добавления маркера ~" if mode == "add" else "Этап снятия маркера ~"
     log.stage(f"{title}: {root.name}")
@@ -144,11 +145,11 @@ def _run(root: Path, opts: Options, log, mode: str) -> Stats:
     return stats
 
 
-def run_add(root: Path, opts: Options, log) -> Stats:
+def run_add(root: Path, opts: Options, log: LogSink) -> Stats:
     """Добавить маркер неуверенности `~` всем медиафайлам в папке (рекурсивно)."""
     return _run(root, opts, log, "add")
 
 
-def run_remove(root: Path, opts: Options, log) -> Stats:
+def run_remove(root: Path, opts: Options, log: LogSink) -> Stats:
     """Снять маркер неуверенности `~` со всех помеченных медиафайлов в папке."""
     return _run(root, opts, log, "remove")

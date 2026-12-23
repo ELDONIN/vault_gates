@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import os
 import shutil
 import sys
@@ -5,11 +8,12 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
-from vault_gates import context, metadata
+from vault_gates import context, metadata, tools
 from vault_gates.errors import Interrupted
 
-from tests.helpers import make_image, run_cmd, which
+from tests.helpers import make_image, make_log, run_cmd, which
 
 
 class TestMetadata(unittest.TestCase):
@@ -67,6 +71,31 @@ class TestMetadata(unittest.TestCase):
                 self.assertNotIn(str(path), batch)
             else:
                 self.assertEqual(batch.get(str(path)), expected)
+
+    def test_exif_present_batch_continues_after_failed_batch(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p1 = tmp / "a.jpg"
+        p2 = tmp / "b.jpg"
+        p1.write_bytes(b"x")
+        p2.write_bytes(b"y")
+        payload = json.dumps([{"SourceFile": str(p2),
+                               "DateTimeOriginal": "2024:05:01 10:20:30"}])
+        ok = tools.ToolResult(rc=0, stdout=payload, stderr="", sec=0.0,
+                              cmd=["exiftool"])
+        log = make_log(tmp, "exif_batch")
+        try:
+            with mock.patch.object(metadata.tools, "which", return_value="/usr/bin/exiftool"), \
+                    mock.patch.object(metadata, "STAT_BATCH_SIZE", 1), \
+                    mock.patch.object(metadata.tools, "run_tool",
+                                      side_effect=[RuntimeError("boom"), ok]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                found = metadata.exif_present_batch([p1, p2], log=log)
+        finally:
+            log.close()
+        self.assertEqual(found, {str(p2)})
+        text = (tmp / "logs" / "exif_batch.log").read_text(encoding="utf-8")
+        self.assertIn("Не удалось проверить EXIF у пачки файлов", text)
 
     @unittest.skipUnless(which("exiftool") and which("ffmpeg"), "нужны exiftool и ffmpeg")
     def test_exif_guess_batch(self):

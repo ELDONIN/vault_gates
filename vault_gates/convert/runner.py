@@ -11,8 +11,9 @@ from typing import Callable, Optional
 
 from .. import context, fsutil, tools
 from ..errors import ConversionError, Interrupted
-from ..logging_setup import format_size, reason_text
+from ..report import format_size, reason_text
 from ..models import Options, Stats
+from ..runlog import LogSink
 
 
 @dataclass
@@ -40,15 +41,20 @@ def skip_outcome(src: Path, dst: Path, reason: str) -> Outcome:
     return Outcome(src, dst, "skip", reason, size_of(src), size_of(dst))
 
 
-def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
-                opts: Options, *, size_check: bool = False,
+def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list],
+                log: LogSink, opts: Options, *, size_check: bool = False,
                 preserve_mtime: bool = False,
-                allow_inplace: bool = False) -> Outcome:
+                allow_inplace: bool = False,
+                skip_on_failure: str = "") -> Outcome:
     """Конвертировать один файл: temp + проверка + атомарный os.replace.
 
     Целевое имя резервируется на время конвертации, чтобы два параллельных
     потока с разными исходниками и одинаковым stem (a.jpg + a.png → a.jxl)
     не перезаписали результат друг друга.
+
+    skip_on_failure — код причины, если ненулевой код возврата утилиты и/или
+    пустой результат считаются штатным пропуском, а не ошибкой (например,
+    `djxl -J` для `.jxl` без восстановимого JPEG-битстрима).
     """
     src_size = size_of(src)
     if dst == src and not allow_inplace:
@@ -57,7 +63,8 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
         return skip_outcome(src, dst, "exists")
     if opts.dry_run:
         log.info(f"PLAN '{src.name}' -> '{dst.name}' (dry-run)")
-        return Outcome(src, dst, "ok", "dry-run", src_size, 0)
+        # dry-run ничего не кодирует: байты не должны попадать в статистику
+        return Outcome(src, dst, "ok", "dry-run", 0, 0)
 
     ctx = context.current()
     key = ctx.reserve_target(dst)
@@ -73,6 +80,9 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
         res = tools.run_tool(cmd, log=log)
         ok = res.rc == 0 and tmp.exists() and tmp.stat().st_size > 0
         if not ok:
+            if skip_on_failure:
+                tmp.unlink(missing_ok=True)
+                return Outcome(src, dst, "skip", skip_on_failure, src_size, 0)
             raise ConversionError(tools.tool_error(Path(res.cmd[0]).name, res))
         new_size = tmp.stat().st_size
         if size_check and new_size >= src_size:
@@ -105,7 +115,7 @@ def convert_one(src: Path, dst: Path, build_cmd: Callable[[Path], list], log,
 
 
 def run_stage(files: list[Path], worker: Callable[[Path], Outcome],
-              opts: Options, log, jobs: Optional[int] = None) -> Stats:
+              opts: Options, log: LogSink, jobs: Optional[int] = None) -> Stats:
     """Запустить worker по файлам (пул потоков) и агрегировать статистику."""
     stats = Stats()
     if not files:

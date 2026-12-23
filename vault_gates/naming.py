@@ -213,10 +213,22 @@ def rename_no_clobber(src: Path, dst: Path) -> None:
     except FileExistsError:
         raise
     except OSError:
-        # hardlink недоступен (например, разные ФС) — проверка + rename
-        if dst.exists():
-            raise FileExistsError(errno.EEXIST, "File exists", str(dst))
-        os.rename(src, dst)
+        # hardlink недоступен (например, разные ФС): резервируем имя
+        # эксклюзивным созданием и атомарно подменяем заготовку (без TOCTOU
+        # «проверка exists → os.rename», который может перезаписать цель)
+        try:
+            fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            raise FileExistsError(errno.EEXIST, "File exists", str(dst)) from None
+        os.close(fd)
+        try:
+            os.replace(src, dst)
+        except OSError:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
         return
     try:
         os.unlink(src)

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from pathlib import Path
 from typing import Optional
 
 from .errors import Interrupted
+from .fsutil import path_key
 
 DEFAULT_PROCESS_LIMIT = 4
 
@@ -22,6 +22,9 @@ class RunContext:
         self._slots = threading.BoundedSemaphore(self._limit)
         self._active: set = set()
         self._reserved: set[str] = set()
+        # кэш результатов проверок в рамках одного запуска (не протекает
+        # между запусками: каждый запуск получает свежий RunContext)
+        self.cache: dict[str, object] = {}
 
     # --- отмена ---
     @property
@@ -72,7 +75,7 @@ class RunContext:
 
     # --- резервирование целевых имён ---
     def reserve_target(self, dst: Path) -> Optional[str]:
-        key = os.path.normcase(os.path.abspath(str(dst)))
+        key = path_key(dst)
         with self._lock:
             if key in self._reserved:
                 return None

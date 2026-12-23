@@ -7,6 +7,7 @@ from typing import Optional
 
 from .. import formats, fsutil, tools
 from ..models import Options, Stats
+from ..runlog import LogSink
 from . import runner
 
 INPUT_EXTS = formats.OPUS_INPUT_EXTS
@@ -22,7 +23,7 @@ def required_tools(root: Path, opts: Options,
     return {"ffmpeg"} if sources else set()
 
 
-def run(root: Path, opts: Options, log) -> Stats:
+def run(root: Path, opts: Options, log: LogSink) -> Stats:
     log.stage("Этап: аудио → Opus")
     files = discover(root)
     need = required_tools(root, opts, files)

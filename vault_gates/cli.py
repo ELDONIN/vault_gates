@@ -12,22 +12,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import (__version__, context, fsutil, layout, lock, naming, photos_to_pdf,
-               rename, tools, uncertainty)
+from . import (__version__, context, fsutil, hdr, jpeg_sort, layout, lock, naming,
+               photos_to_pdf, rename, tools, uncertainty)
 from .convert import jxl, mkv, opus, webp
 from .errors import Interrupted, ToolMissingError, UsageError, VaultGatesError
-from .logging_setup import Console, LogQuota, RunLog
-from .models import Options, PipelineSummary, Stats, disposal_note
+from .console import Console
+from .runlog import RunLog, cleanup_legacy_logs
+from .models import (DEFAULT_JXL_DISTANCE, DEFAULT_WEBP_LOSSY_QUALITY, Options,
+                     PipelineSummary, Stats, disposal_note)
 
-# Порядок выполнения по умолчанию — как нумерация рабочих папок (!01 … !06):
+# Порядок выполнения по умолчанию — как нумерация рабочих папок (!01 … !07):
 # !03_rename (пайплайн rename) выполняется третьим.
 PIPELINE_ORDER = ["rename_jxl_opus_mkv", "rename_webp_opus_mkv", "rename", "photos_to_PDF",
-                  "rename_add_~", "rename_remove_~"]
+                  "jpeg_sort", "rename_add_~", "rename_remove_~"]
 PIPELINE_STAGES = {
     "rename": ["rename"],
     "rename_jxl_opus_mkv": ["rename", "jxl", "opus", "mkv"],
     "rename_webp_opus_mkv": ["rename", "webp", "opus", "mkv"],
     "photos_to_PDF": ["pdf"],
+    "jpeg_sort": ["jxl_restore", "sort_photos"],
     "rename_add_~": ["add_mark"],
     "rename_remove_~": ["remove_mark"],
 }
@@ -38,14 +41,16 @@ _IMAGE_PIPELINES = {"rename_jxl_opus_mkv", "rename_webp_opus_mkv"}
 _RENAME_PIPELINES = {"rename", *_IMAGE_PIPELINES}
 _MARK_POSITION_PIPELINES = _RENAME_PIPELINES | {"rename_add_~"}
 _PDF_PIPELINE = "photos_to_PDF"
-_REDIRECT_PIPELINES = _IMAGE_PIPELINES | {_PDF_PIPELINE}
+_JPEG_SORT_PIPELINE = "jpeg_sort"
+_REDIRECT_PIPELINES = _IMAGE_PIPELINES | {_PDF_PIPELINE, _JPEG_SORT_PIPELINE}
 _MARK_STAGES = {"rename", "add_mark", "remove_mark"}
 
 # dest из argparse -> (название опции, пайплайны, где она применяется)
 OPTION_USAGE: dict[str, tuple[str, set[str]]] = {
     "lossy": ("--lossy", _IMAGE_PIPELINES),
+    "lossless": ("--lossless", _IMAGE_PIPELINES),
     "quality": ("-q/--quality", _IMAGE_PIPELINES),
-    "distance": ("-d/--distance", _IMAGE_PIPELINES),
+    "distance": ("-d/--distance", {"rename_jxl_opus_mkv"}),
     "effort": ("-e/--effort", _IMAGE_PIPELINES),
     "no_lossless_jpeg": ("--no-lossless-jpeg", {"rename_jxl_opus_mkv"}),
     "webp_z": ("-z/--lossless-level", {"rename_webp_opus_mkv"}),
@@ -68,16 +73,105 @@ OPTION_USAGE: dict[str, tuple[str, set[str]]] = {
 }
 
 
+_DEFAULT_ARGS: argparse.Namespace | None = None
+
+
+def _default_args() -> argparse.Namespace:
+    """Дефолтные значения парсера (считаются один раз на процесс)."""
+    global _DEFAULT_ARGS
+    if _DEFAULT_ARGS is None:
+        _DEFAULT_ARGS = build_parser().parse_args([])
+    return _DEFAULT_ARGS
+
+
 def _warn_irrelevant_options(pipelines: list[tuple[str, Path]],
                              args: argparse.Namespace, console: Console) -> None:
     """Предупредить об опциях, которые не применяются к выбранным папкам."""
     selected = {name for name, _path in pipelines}
-    defaults = vars(build_parser().parse_args([]))
+    defaults = vars(_default_args())
     for dest, (title, applicable) in sorted(OPTION_USAGE.items()):
         if selected & applicable:
             continue
         if getattr(args, dest, None) != defaults.get(dest):
             console.warn(f"Опция {title} не применяется к выбранным папкам — игнорируется")
+
+
+def _image_jxl_plan(opts: Options) -> str:
+    """Описание кодирования этапа JPEG XL (для стартовой сводки)."""
+    if opts.jxl_lossy:
+        if opts.distance is not None:
+            setting = f"d={opts.distance:g}"
+        elif opts.quality is not None:
+            setting = f"q={opts.quality}"
+        else:
+            setting = f"d={DEFAULT_JXL_DISTANCE:g}"
+        return (f"изображения → JPEG XL: с потерями, {setting}, effort {opts.effort}; "
+                "HDR: Ultra HDR → HDR-JXL (Rec.2100 PQ)")
+    if opts.no_lossless_jpeg:
+        return (f"изображения → JPEG XL: без потерь, пиксельный "
+                f"(d=0, effort {opts.effort}); "
+                "HDR: Ultra HDR → HDR-JXL (Rec.2100 PQ)")
+    return (f"изображения → JPEG XL: без потерь "
+            f"(JPEG — lossless-транскод, остальные — d=0, effort {opts.effort}); "
+            "HDR: Ultra HDR — lossless JPEG-транскод")
+
+
+def _image_webp_plan(opts: Options) -> str:
+    """Описание кодирования этапа WebP (для стартовой сводки)."""
+    if opts.webp_lossy:
+        quality = (opts.quality if opts.quality is not None
+                   else DEFAULT_WEBP_LOSSY_QUALITY)
+        return (f"изображения → WebP: с потерями, q={quality}, "
+                f"method {opts.webp_method}; HDR → SDR: тонмаппинг (предупреждение)")
+    return (f"изображения → WebP: без потерь, z={opts.webp_z}; "
+            "HDR → SDR: тонмаппинг (предупреждение)")
+
+
+def _pdf_plan(opts: Options) -> str:
+    """Описание сборки PDF (для стартовой сводки)."""
+    if opts.no_compress:
+        return "фото → PDF: без потерь (img2pdf); HDR → SDR: тонмаппинг (предупреждение)"
+    text = f"фото → PDF: JPEG quality {opts.pdf_quality}"
+    if opts.resize:
+        text += f", ресайз до {opts.resize}"
+    return text + "; HDR → SDR: тонмаппинг (предупреждение)"
+
+
+# этап -> описание того, что и как кодируется (стартовая сводка, шапка лога)
+_STAGE_DESCRIBERS: dict[str, Callable[[Options], str]] = {
+    "rename": lambda opts: "переименование",
+    "jxl": _image_jxl_plan,
+    "webp": _image_webp_plan,
+    "opus": lambda opts: f"аудио → Opus: {opts.audio_bitrate}, VBR {opts.vbr}",
+    "mkv": lambda opts: (f"видео → MKV: HEVC crf {opts.crf}, preset {opts.preset}, "
+                         f"аудио Opus {opts.audio_bitrate}"),
+    "pdf": _pdf_plan,
+    "jxl_restore": lambda opts: ("JPEG XL → JPEG: восстановление из битстрима "
+                                 "(неудачные остаются .jxl)"),
+    "sort_photos": lambda opts: ("сортировка фото: с EXIF → with_exif, "
+                                 "без EXIF → without_exif, остальное → not_jxl"),
+    "add_mark": lambda opts: "маркер ~: добавить (кодирования нет)",
+    "remove_mark": lambda opts: "маркер ~: снять (кодирования нет)",
+}
+
+
+def describe_stage_plan(name: str, opts: Options) -> str:
+    """Что и в каком качестве кодирует пайплайн (стартовая сводка, шапка лога)."""
+    parts: list[str] = []
+    for stage in PIPELINE_STAGES[name]:
+        describer = _STAGE_DESCRIBERS.get(stage)
+        parts.append(describer(opts) if describer is not None else stage)
+    if parts == ["переименование"]:
+        return "переименование (кодирования нет)"
+    return "; ".join(parts) if parts else "кодирования нет"
+
+
+def startup_banner(pipelines: list[tuple[str, Path]], opts: Options) -> list[str]:
+    """Строки стартовой сводки: выбранные пайплайны и параметры кодирования."""
+    lines = ["Что и как кодируется:"]
+    for name, path in pipelines:
+        lines.append(f"  {path.name}: {describe_stage_plan(name, opts)}")
+    return lines
 
 
 def _parse_duration_hours(text: str) -> float:
@@ -152,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="vault_gates: обработка drop-box папок "
                     f"{layout.FOLDER_RENAME_JXL}/, {layout.FOLDER_RENAME_WEBP}/, "
                     f"{layout.FOLDER_RENAME}/, {layout.FOLDER_PHOTOS_PDF}/, "
+                    f"{layout.FOLDER_JPEG_SORT}/, "
                     f"{layout.FOLDER_RENAME_ADD}/, {layout.FOLDER_RENAME_REMOVE}/.")
     p.add_argument("folders", nargs="*", metavar="ПАПКА",
                    help="рабочие папки для обработки (по умолчанию все)")
@@ -177,7 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="вывод утилит в логе: short — обрезка успешных вызовов, "
                         "full — целиком (при ошибках всегда целиком)")
     p.add_argument("--log-max-size", type=_parse_size, default="50M", metavar="SIZE",
-                   help="лимит суммарного размера каталога логов (например 50M, 512K; "
+                   help="лимит размера одного лог-файла (например 50M, 512K; "
+                        "при превышении старые записи обрезаются; "
                         "0 — без лимита; по умолчанию 50M)")
     p.add_argument("--no-color", action="store_true", help="отключить цвета")
     p.add_argument("--table-style", choices=["auto", "box", "light", "ascii", "plain"],
@@ -197,9 +293,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="порог 'дата из будущего' (по умолчанию 24h)")
     p.add_argument("--min-date", type=_parse_date, default=datetime(1990, 1, 1), metavar="DATE")
     # изображения
-    p.add_argument("--lossy", action="store_true", help="кодировать с потерями (jxl/webp)")
-    p.add_argument("-q", "--quality", type=_int_range(0, 100), default=90, metavar="0..100")
-    p.add_argument("-d", "--distance", type=_float_range(0.0, 25.0), default=None, metavar="0..25")
+    image_lossy = p.add_mutually_exclusive_group()
+    image_lossy.add_argument("--lossy", action="store_true",
+                             help="кодировать WebP тоже с потерями "
+                                  "(JXL уже с потерями d=1 по умолчанию)")
+    image_lossy.add_argument("--lossless", action="store_true",
+                             help="кодировать изображения без потерь "
+                                  "(отключает потери JXL)")
+    p.add_argument("-q", "--quality", type=_int_range(0, 100), default=None, metavar="0..100",
+                   help="качество с потерями (WebP: по умолчанию 90; "
+                        "JXL: маппится в distance)")
+    p.add_argument("-d", "--distance", type=_float_range(0.0, 25.0), default=None, metavar="0..25",
+                   help="визуальная дистанция JXL (по умолчанию 1)")
     p.add_argument("-e", "--effort", type=_int_range(1, 10), default=7, metavar="1..10")
     p.add_argument("--no-lossless-jpeg", action="store_true")
     p.add_argument("-z", "--lossless-level", dest="webp_z",
@@ -252,7 +357,8 @@ def options_from_args(args: argparse.Namespace, root: Path) -> Options:
         mark_position=args.mark_position,
         future_skew_hours=args.future_skew,
         min_date=args.min_date,
-        lossy=args.lossy,
+        jxl_lossy=not args.lossless,
+        webp_lossy=args.lossy,
         quality=args.quality,
         distance=args.distance,
         effort=args.effort,
@@ -302,15 +408,32 @@ def _resolve_pipelines(root: Path, folders: list[str]) -> list[tuple[str, Path]]
 
 _MEDIA_STAGES = {"jxl": jxl, "webp": webp, "opus": opus, "mkv": mkv}
 
+# этап -> функция запуска (диспетчер пайплайна)
+_STAGE_RUNNERS: dict[str, Callable[[Path, Options, RunLog], Stats]] = {
+    "rename": rename.run,
+    "jxl": jxl.run,
+    "webp": webp.run,
+    "opus": opus.run,
+    "mkv": mkv.run,
+    "pdf": photos_to_pdf.run,
+    "jxl_restore": jpeg_sort.run_restore,
+    "sort_photos": jpeg_sort.run_sort,
+    "add_mark": uncertainty.run_add,
+    "remove_mark": uncertainty.run_remove,
+}
+
 
 def _collect_required(name: str, path: Path, opts: Options) -> set[str]:
+    """Утилиты (и hdr.UHDR_CAPABILITY), нужные пайплайну для pre-flight."""
     need: set[str] = set()
     stages = [s for s in PIPELINE_STAGES[name] if s not in _MARK_STAGES]
     if not stages:
         return need
     if "pdf" in stages:
         need |= photos_to_pdf.required_tools(path, opts)
-    media_stages = [s for s in stages if s != "pdf"]
+    if name == _JPEG_SORT_PIPELINE:
+        need |= jpeg_sort.required_tools(path, opts)
+    media_stages = [s for s in stages if s in _MEDIA_STAGES]
     if not media_stages:
         return need
     # один обход каталога на пайплайн вместо отдельного discover для каждого этапа
@@ -323,54 +446,26 @@ def _collect_required(name: str, path: Path, opts: Options) -> set[str]:
     return need
 
 
-def _log_base(log_dir: Path, name: str, ts: str) -> str:
-    """Уникальная база имени лога в пределах секунды (без перезаписи чужих логов)."""
-    base = f"{name}_{ts}"
-    counter = 2
-    candidate = base
-    while ((log_dir / f"{candidate}.log").exists()
-           or (log_dir / f"{candidate}.jsonl").exists()):
-        candidate = f"{base}_{counter}"
-        counter += 1
-    return candidate
-
-
 def _run_pipeline(name: str, path: Path, opts: Options, console: Console,
-                  log_dir: Path, quota: LogQuota | None = None) -> PipelineSummary:
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    base = _log_base(log_dir, name, ts)
-    log_path = log_dir / f"{base}.log"
+                  log_dir: Path) -> PipelineSummary:
+    # фиксированные имена: запуски дописываются в один файл на пайплайн
+    log_path = log_dir / f"{name}.log"
     manifest_path = None
     if name in HAS_MANIFEST and not opts.dry_run:
-        manifest_path = log_dir / f"{base}.jsonl"
+        manifest_path = log_dir / f"{name}.jsonl"
     log = RunLog(log_path, console, manifest_path=manifest_path, level=opts.log_level,
-                 tool_output_full=opts.log_tool_output == "full", quota=quota,
-                 log_format=opts.log_format)
+                 tool_output_full=opts.log_tool_output == "full",
+                 max_bytes=opts.log_max_size, log_format=opts.log_format)
     total = Stats()
     try:
-        log.begin_pipeline(name, path, opts)
+        log.begin_pipeline(name, path, opts, encoding=describe_stage_plan(name, opts))
         for stage in PIPELINE_STAGES[name]:
             if context.current().cancelled:
                 raise Interrupted()
-            if stage == "rename":
-                st = rename.run(path, opts, log)
-            elif stage == "jxl":
-                st = jxl.run(path, opts, log)
-            elif stage == "webp":
-                st = webp.run(path, opts, log)
-            elif stage == "opus":
-                st = opus.run(path, opts, log)
-            elif stage == "mkv":
-                st = mkv.run(path, opts, log)
-            elif stage == "pdf":
-                st = photos_to_pdf.run(path, opts, log)
-            elif stage == "add_mark":
-                st = uncertainty.run_add(path, opts, log)
-            elif stage == "remove_mark":
-                st = uncertainty.run_remove(path, opts, log)
-            else:  # pragma: no cover
+            runner_fn = _STAGE_RUNNERS.get(stage)
+            if runner_fn is None:  # pragma: no cover
                 raise UsageError(f"Неизвестный этап: {stage}")
-            total.merge(st)
+            total.merge(runner_fn(path, opts, log))
         log.file_stat(f"Итого ({name})", total)
         sec = log.elapsed()
         summary = PipelineSummary(name=name, folder=path, stats=total,
@@ -435,20 +530,37 @@ def _run_cli(root: Path, args: argparse.Namespace, console: Console) -> int:
         return 2
 
     missing: dict[str, str] = {}
+    problems: list[str] = []
     for name, path in pipelines:
-        for tool_name in sorted(_collect_required(name, path, opts)):
+        need = _collect_required(name, path, opts)
+        names, needs_uhdr = hdr.split_capabilities(need)
+        for tool_name in names:
             if tools.which(tool_name) is None:
                 missing[tool_name] = tools.package_hint(tool_name)
+        # поддержка Ultra HDR — не отдельная утилита, а возможность magick:
+        # проверяем до начала работы, чтобы этап rename не прошёл впустую
+        if needs_uhdr and "magick" not in missing:
+            try:
+                hdr.require_uhdr_support()
+            except ToolMissingError as exc:
+                if str(exc) not in problems:
+                    problems.append(str(exc))
     if missing:
         parts = [f"{tool} ({hint})" for tool, hint in sorted(missing.items())]
         console.error("Не найдены обязательные утилиты: " + ", ".join(parts))
         return 2
+    for message in problems:
+        console.error(message)
+    if problems:
+        return 2
 
     _warn_irrelevant_options(pipelines, args, console)
 
-    # лимит каталога логов: старые запуски удаляются до начала записи новых
-    quota = LogQuota(log_dir, opts.log_max_size, PIPELINE_ORDER)
-    quota.prune()
+    for line in startup_banner(pipelines, opts):
+        console.info(line)
+
+    # устаревшие пофайловые логи старых запусков удаляются до начала записи
+    cleanup_legacy_logs(log_dir, PIPELINE_ORDER)
 
     def _on_signal(signum, frame):
         # только выставляем флаг: raise из обработчика сигнала может
@@ -466,7 +578,7 @@ def _run_cli(root: Path, args: argparse.Namespace, console: Console) -> int:
         for name, path in pipelines:
             if context.current().cancelled:
                 raise Interrupted()
-            summary = _run_pipeline(name, path, opts, console, log_dir, quota)
+            summary = _run_pipeline(name, path, opts, console, log_dir)
             summaries.append(summary)
             total.merge(summary.stats)
     except Interrupted:

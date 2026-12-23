@@ -16,10 +16,13 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(layout.PIPELINE_DIRS["rename_webp_opus_mkv"],
                          "!02_rename_webp_opus_mkv")
         self.assertEqual(layout.PIPELINE_DIRS["photos_to_PDF"], "!04_photos_to_PDF")
-        self.assertEqual(layout.PIPELINE_DIRS["rename_add_~"], "!05_rename_add_~")
-        self.assertEqual(layout.PIPELINE_DIRS["rename_remove_~"], "!06_rename_remove_~")
+        self.assertEqual(layout.PIPELINE_DIRS["jpeg_sort"], "!05_jpeg_sort")
+        self.assertEqual(layout.PIPELINE_DIRS["rename_add_~"], "!06_rename_add_~")
+        self.assertEqual(layout.PIPELINE_DIRS["rename_remove_~"], "!07_rename_remove_~")
         self.assertEqual(len(set(layout.PIPELINE_DIRS.values())),
                          len(layout.PIPELINE_DIRS))
+        self.assertEqual(layout.JPEG_SORT_BUCKETS,
+                         ("with_exif", "without_exif", "not_jxl"))
 
     def test_resolve_pipeline_aliases(self):
         self.assertEqual(layout.resolve_pipeline("rename_jxl_opus_mkv"),
@@ -29,10 +32,13 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(layout.resolve_pipeline("!02_rename_webp_opus_mkv"),
                          "rename_webp_opus_mkv")
         self.assertEqual(layout.resolve_pipeline("photos_to_pdf"), "photos_to_PDF")
+        self.assertEqual(layout.resolve_pipeline("jpeg"), "jpeg_sort")
+        self.assertEqual(layout.resolve_pipeline("jpegsort"), "jpeg_sort")
+        self.assertEqual(layout.resolve_pipeline("!05_jpeg_sort"), "jpeg_sort")
         self.assertEqual(layout.resolve_pipeline("rename_add"), "rename_add_~")
-        self.assertEqual(layout.resolve_pipeline("!05_rename_add_~"), "rename_add_~")
+        self.assertEqual(layout.resolve_pipeline("!06_rename_add_~"), "rename_add_~")
         self.assertEqual(layout.resolve_pipeline("rename_remove"), "rename_remove_~")
-        self.assertEqual(layout.resolve_pipeline("!06_rename_remove_~"),
+        self.assertEqual(layout.resolve_pipeline("!07_rename_remove_~"),
                          "rename_remove_~")
         self.assertIsNone(layout.resolve_pipeline("bogus"))
 
@@ -41,7 +47,7 @@ class TestLayout(unittest.TestCase):
                      "!00 ignore", ".git", ".hidden"):
             self.assertTrue(layout.is_skip_dir(name), name)
         for name in ("rename", "!03_rename", "album", "!01_rename_jxl_opus_mkv",
-                     "!05_rename_add_~"):
+                     "!05_jpeg_sort", "!06_rename_add_~"):
             self.assertFalse(layout.is_skip_dir(name), name)
 
     def test_strip_number_prefix(self):

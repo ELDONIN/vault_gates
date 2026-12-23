@@ -10,6 +10,9 @@ requires-python = ">=3.10"
 dependencies = []
 dynamic = ["version"]
 
+[project.optional-dependencies]
+dev = ["ruff==0.17.7", "mypy==1.14.1"]
+
 [project.scripts]
 vault-gates = "vault_gates.cli:script_main"
 

@@ -10,10 +10,14 @@ FOLDER_RENAME_JXL = "!01_rename_jxl_opus_mkv"
 FOLDER_RENAME_WEBP = "!02_rename_webp_opus_mkv"
 FOLDER_RENAME = "!03_rename"
 FOLDER_PHOTOS_PDF = "!04_photos_to_PDF"
-FOLDER_RENAME_ADD = "!05_rename_add_~"
-FOLDER_RENAME_REMOVE = "!06_rename_remove_~"
+FOLDER_JPEG_SORT = "!05_jpeg_sort"
+FOLDER_RENAME_ADD = "!06_rename_add_~"
+FOLDER_RENAME_REMOVE = "!07_rename_remove_~"
 FOLDER_TRASH = "!98_trash"
 FOLDER_LOGS = "!99_logs"
+
+# Корзины раскладки внутри папки пайплайна jpeg_sort
+JPEG_SORT_BUCKETS = ("with_exif", "without_exif", "not_jxl")
 
 # Файл межпроцессной блокировки запуска (в корне drop-box, скрытый)
 LOCK_FILE = ".vault_gates.lock"
@@ -25,6 +29,7 @@ NUMBERED_DIRS = (
     FOLDER_RENAME_WEBP,
     FOLDER_RENAME,
     FOLDER_PHOTOS_PDF,
+    FOLDER_JPEG_SORT,
     FOLDER_RENAME_ADD,
     FOLDER_RENAME_REMOVE,
     FOLDER_TRASH,
@@ -37,6 +42,7 @@ PIPELINE_DIRS: dict[str, str] = {
     "rename_jxl_opus_mkv": FOLDER_RENAME_JXL,
     "rename_webp_opus_mkv": FOLDER_RENAME_WEBP,
     "photos_to_PDF": FOLDER_PHOTOS_PDF,
+    "jpeg_sort": FOLDER_JPEG_SORT,
     "rename_add_~": FOLDER_RENAME_ADD,
     "rename_remove_~": FOLDER_RENAME_REMOVE,
 }
@@ -46,6 +52,8 @@ _PIPELINE_ALIASES = {
     "rename_jxl": "rename_jxl_opus_mkv",
     "rename_webp": "rename_webp_opus_mkv",
     "photos_to_pdf": "photos_to_PDF",
+    "jpeg": "jpeg_sort",
+    "jpegsort": "jpeg_sort",
     "rename_add": "rename_add_~",
     "rename_remove": "rename_remove_~",
     "add": "rename_add_~",

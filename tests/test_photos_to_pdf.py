@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from vault_gates import photos_to_pdf
+from vault_gates import context, hdr, photos_to_pdf, tools
 from vault_gates.models import Options
 
 from tests.helpers import make_image, make_log, run_cmd, which
@@ -162,6 +163,72 @@ class TestPhotosToPdf(unittest.TestCase):
         self.assertTrue((self.work / "a.pdf").exists())
         self.assertFalse((self.work / "a.png").exists())
         self.assertTrue((trash / "a.png").exists())
+
+
+class TestPhotosToPdfWithMocks(unittest.TestCase):
+    """Оркестрация этапа с замоканным magick (без внешних утилит)."""
+
+    def test_run_builds_pdf_and_disposes_sources(self):
+        previous = context.install(context.RunContext())
+        self.addCleanup(context.install, previous)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "photos_to_PDF"
+            work.mkdir()
+            (work / "a.png").write_bytes(b"png-bytes")
+            (work / "b.jpg").write_bytes(b"jpg-bytes")
+            log = make_log(root, "pdf_mock")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, log=None, timeout=None):
+                calls.append([str(c) for c in cmd])
+                Path(str(cmd[-1])).write_bytes(b"%PDF-1.4 fake")
+                return tools.ToolResult(rc=0, stdout="", stderr="", sec=0.0,
+                                        cmd=[str(c) for c in cmd])
+
+            try:
+                with mock.patch.object(hdr, "classify_batch", return_value={}), \
+                        mock.patch.object(tools, "require_tools"), \
+                        mock.patch.object(photos_to_pdf.tools, "run_tool",
+                                          side_effect=fake_run):
+                    stats = photos_to_pdf.run(work, Options(jobs=1), log)
+            finally:
+                log.close()
+            self.assertEqual((stats.ok, stats.fail, stats.deleted), (2, 0, 2))
+            self.assertTrue((work / "a.pdf").exists())
+            self.assertTrue((work / "b.pdf").exists())
+            self.assertFalse((work / "a.png").exists())
+            self.assertEqual([c[0] for c in calls], ["magick", "magick"])
+            self.assertEqual(sorted(p.name for p in work.iterdir()),
+                             ["a.pdf", "b.pdf"])
+
+    def test_failed_magick_keeps_sources(self):
+        previous = context.install(context.RunContext())
+        self.addCleanup(context.install, previous)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "photos_to_PDF"
+            work.mkdir()
+            photo = work / "bad.png"
+            photo.write_bytes(b"not an image")
+            log = make_log(root, "pdf_mock_fail")
+
+            def fake_run(cmd, log=None, timeout=None):
+                return tools.ToolResult(rc=1, stdout="", stderr="boom", sec=0.0,
+                                        cmd=[str(c) for c in cmd])
+
+            try:
+                with mock.patch.object(hdr, "classify_batch", return_value={}), \
+                        mock.patch.object(tools, "require_tools"), \
+                        mock.patch.object(photos_to_pdf.tools, "run_tool",
+                                          side_effect=fake_run):
+                    stats = photos_to_pdf.run(work, Options(jobs=1), log)
+            finally:
+                log.close()
+            self.assertEqual((stats.ok, stats.fail, stats.deleted), (0, 1, 0))
+            self.assertTrue(photo.exists())
+            self.assertFalse((work / "bad.pdf").exists())
+            self.assertEqual([p.name for p in work.iterdir()], ["bad.png"])
 
 
 if __name__ == "__main__":
