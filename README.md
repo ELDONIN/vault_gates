@@ -85,7 +85,7 @@ vault-gates --version
 |---|---|---|
 | `perl-image-exiftool` | `exiftool` | чтение EXIF (`DateTimeOriginal`, `SubSec*`) в этапе переименования |
 | `libjxl` | `cjxl`, `djxl` | кодирование JPEG XL; декодирование `.jxl` (WebP-этап, проверки) |
-| `libwebp` | `cwebp`, `dwebp` | кодирование и декодирование WebP |
+| `libwebp-utils` | `cwebp`, `dwebp` | кодирование и декодирование WebP (в актуальном Arch CLI-утилиты вынесены из `libwebp` в `libwebp-utils`) |
 | `ffmpeg` | `ffmpeg`, `ffprobe` | аудио → Opus, видео → MKV/HEVC, проверка кодека, декодирование редких входов |
 | `img2pdf` | `img2pdf` | `!04_photos_to_PDF` в режиме без потерь (`--no-compress`) |
 | `imagemagick` | `magick` (`convert`) | `!04_photos_to_PDF`: сжатие `-q`, ресайз `-r`, поворот по EXIF; декодирование `.bmp` перед `cwebp`; HDR-фото: декодирование Ultra HDR (кодер `UHDR`, нужен `libultrahdr`) |
@@ -94,7 +94,7 @@ vault-gates --version
 Установка (Arch Linux):
 
 ```bash
-sudo pacman -S perl-image-exiftool libjxl libwebp ffmpeg img2pdf imagemagick libultrahdr
+sudo pacman -S perl-image-exiftool libjxl libwebp-utils ffmpeg img2pdf imagemagick libultrahdr
 ```
 
 Пакеты в Debian/Ubuntu (те же утилиты):

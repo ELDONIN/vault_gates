@@ -23,7 +23,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 from . import context, fsutil, tools
 from .errors import ConversionError, Interrupted, ToolMissingError

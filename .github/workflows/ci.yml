@@ -56,12 +56,21 @@ jobs:
     steps:
       - name: Install media tools (и git для checkout)
         run: |
-          pacman -Syu --noconfirm ffmpeg libjxl libwebp imagemagick img2pdf \
+          # CLI-утилиты WebP в актуальном Arch вынесены из libwebp в libwebp-utils
+          pacman -Syu --noconfirm ffmpeg libjxl libwebp-utils imagemagick img2pdf \
             perl-image-exiftool libultrahdr python git
+          # exiftool ставится в /usr/bin/vendor_perl, а этот каталог добавляется
+          # в PATH только через /etc/profile (логин-шелл); шаги в контейнере — нелогиновые
+          ln -sf /usr/bin/vendor_perl/exiftool /usr/local/bin/exiftool
           # ImageMagick по умолчанию может запрещать запись PDF (нужно для photos_to_pdf)
           sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' \
             /etc/ImageMagick-7/policy.xml || true
       - uses: actions/checkout@v4
+      - name: Check required tools are available
+        run: |
+          for t in ffmpeg ffprobe cjxl djxl jxlinfo cwebp dwebp magick img2pdf exiftool ultrahdr_app; do
+            command -v "$t" >/dev/null || { echo "::error::В полном окружении нет утилиты: $t"; exit 1; }
+          done
       - name: Run full test suite (без неожиданных пропусков)
         run: |
           set -o pipefail
@@ -72,5 +81,6 @@ jobs:
           # что тест молча не проверяется (например, забыли пакет)
           if echo "$summary" | grep -q 'skipped='; then
             echo "::error::В полном окружении есть пропущенные тесты: ${summary}"
+            grep -E '\.\.\. skipped' test.log | head -50 || true
             exit 1
           fi
